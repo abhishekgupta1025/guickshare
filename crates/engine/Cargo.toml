@@ -57,3 +57,6 @@ prost-build = "0.13"
 default = ["experimental"]
 experimental = ["bluer", "btleplug"]
 
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

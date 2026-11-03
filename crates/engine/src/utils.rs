@@ -106,13 +106,26 @@ pub fn gen_mdns_endpoint_info(device_type: u8, device_name: &str) -> String {
     URL_SAFE_NO_PAD.encode(&record)
 }
 
-pub fn parse_mdns_endpoint_info(encoded_str: &str) -> Result<(DeviceType, String), anyhow::Error> {
+/// Parses the `n` TXT record of a Quick Share mDNS advertisement.
+///
+/// Layout: `[header][16 bytes salt + encrypted metadata key][name_len][name]`.
+/// The name part is optional: Android omits it when the advertisement is
+/// "hidden" (header bit 4), which current Samsung/Android 16 phones do even on
+/// the "Everyone" receive screen. Upstream required >= 19 bytes and silently
+/// dropped those phones, so they could never be sent to. A missing name is
+/// returned as `None`; the real name arrives in the handshake.
+pub fn parse_mdns_endpoint_info(
+    encoded_str: &str,
+) -> Result<(DeviceType, Option<String>), anyhow::Error> {
     let decoded_bytes = URL_SAFE_NO_PAD.decode(encoded_str)?;
-    if decoded_bytes.len() < 19 {
+    if decoded_bytes.len() < 17 {
         return Err(anyhow!("Invalid data length"));
     }
 
     let device_type = (decoded_bytes[0] >> 1) & 0x7;
+    if decoded_bytes.len() == 17 {
+        return Ok((DeviceType::from_raw_value(device_type), None));
+    }
     let name_length = decoded_bytes[17] as usize;
     if 18 + name_length > decoded_bytes.len() {
         return Err(anyhow!("Invalid name length"));
@@ -121,7 +134,7 @@ pub fn parse_mdns_endpoint_info(encoded_str: &str) -> Result<(DeviceType, String
     let device_name_bytes = &decoded_bytes[18..18 + name_length];
     let device_name = String::from_utf8(device_name_bytes.to_vec())?;
 
-    Ok((DeviceType::from_raw_value(device_type), device_name))
+    Ok((DeviceType::from_raw_value(device_type), Some(device_name)))
 }
 
 pub async fn stream_read_exact<S: tokio::io::AsyncRead + Unpin>(
@@ -267,6 +280,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_nameless_hidden_advert() {
+        // Captured from a Galaxy S22 Ultra (Android 16) on its receive screen.
+        let (dt, name) = parse_mdns_endpoint_info("Mo7di73fJFdN-sI6_FcFh8s").unwrap();
+        assert_eq!(dt as u8, DeviceType::Phone as u8);
+        assert_eq!(name, None);
+    }
+
+    #[test]
+    fn rejects_truncated_advert() {
+        assert!(parse_mdns_endpoint_info("Mo7di73f").is_err());
+    }
+
+    #[test]
     fn test_gen_and_parse_mdns_info() {
         let device_name = "a_device_name";
         let device_type = DeviceType::Laptop;
@@ -277,7 +303,7 @@ mod tests {
         let info = gen_mdns_endpoint_info(device_type.clone() as u8, device_name);
         let parse_info = parse_mdns_endpoint_info(&info).unwrap();
 
-        assert_eq!(parse_info.1, device_name);
+        assert_eq!(parse_info.1.as_deref(), Some(device_name));
         assert_eq!(parse_info.0, device_type);
     }
 }
