@@ -3,7 +3,6 @@ mod firewall;
 mod settings;
 mod ui;
 
-use gpui_kit::component::Theme;
 use gpui_kit::*;
 
 pub fn log_dir() -> Option<std::path::PathBuf> {
@@ -71,7 +70,6 @@ fn main() {
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
-            Theme::sync_system_appearance(Some(window), cx);
             cx.new(|cx| ui::QuickShareApp::new(engine, events, settings, window, cx))
         })
         .expect("failed to open window");

@@ -8,7 +8,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Selectable, Sizable, Theme, ThemeMode, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use rqs_lib::channel::{MessageClient, TransferAction, TransferKind};
@@ -17,7 +17,7 @@ use rqs_lib::{BluetoothState, DeviceType, EndpointInfo, OutboundPayload, SendInf
 
 use crate::bridge::{Command, EngineEvent, EngineHandle};
 use crate::firewall::{self, Firewall};
-use crate::settings::Settings;
+use crate::settings::{Appearance, Settings};
 
 actions!(quickshare, [Paste, Quit]);
 
@@ -112,6 +112,7 @@ pub struct QuickShareApp {
     name_input: Entity<InputState>,
     focus: FocusHandle,
     _events: Task<()>,
+    _appearance: Subscription,
 }
 
 impl QuickShareApp {
@@ -144,6 +145,14 @@ impl QuickShareApp {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
 
+        apply_appearance(settings.appearance, window, cx);
+        // Follow the desktop live when it switches light/dark.
+        let appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
+            if this.settings.appearance == Appearance::System {
+                Theme::sync_system_appearance(Some(window), cx);
+            }
+        });
+
         Self {
             engine,
             settings,
@@ -164,6 +173,7 @@ impl QuickShareApp {
             name_input,
             focus,
             _events: events,
+            _appearance: appearance_sub,
         }
     }
 
@@ -513,6 +523,14 @@ impl QuickShareApp {
 }
 
 // -------------------------------------------------------------------- helpers
+
+fn apply_appearance(a: Appearance, window: &mut Window, cx: &mut App) {
+    match a {
+        Appearance::System => Theme::sync_system_appearance(Some(window), cx),
+        Appearance::Light => Theme::change(ThemeMode::Light, Some(window), cx),
+        Appearance::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
+    }
+}
 
 pub fn hostname() -> String {
     std::fs::read_to_string("/etc/hostname")
@@ -1236,9 +1254,34 @@ impl QuickShareApp {
             );
         }
 
+        let appearance_button = |id: &'static str, label: &'static str, value: Appearance| {
+            Button::new(id)
+                .small()
+                .label(label)
+                .selected(self.settings.appearance == value)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.settings.appearance = value;
+                    this.settings.save();
+                    apply_appearance(value, window, cx);
+                    cx.notify();
+                }))
+        };
+
         v_flex()
             .p_4()
             .gap_6()
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(section("Appearance", ""))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(appearance_button("appearance-system", "System", Appearance::System))
+                            .child(appearance_button("appearance-light", "Light", Appearance::Light))
+                            .child(appearance_button("appearance-dark", "Dark", Appearance::Dark)),
+                    ),
+            )
             .child(
                 v_flex()
                     .gap_2()
