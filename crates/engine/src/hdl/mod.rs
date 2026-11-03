@@ -7,9 +7,9 @@ use crate::securegcm::ukey2_client_init::CipherCommitment;
 use crate::sharing_nearby::wifi_credentials_metadata::SecurityType;
 use crate::utils::RemoteDeviceInfo;
 
-#[cfg(feature = "experimental")]
+#[cfg(all(feature = "experimental", target_os = "linux"))]
 mod ble;
-#[cfg(feature = "experimental")]
+#[cfg(all(feature = "experimental", target_os = "linux"))]
 pub use ble::*;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 mod blea;
@@ -120,6 +120,19 @@ pub struct InnerState {
 /// the other side is gone; it releases the partial file, any hosted
 /// hotspot, and stops the UI from showing "Receiving..." forever.
 pub(crate) const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// After a session moves to Wi-Fi, the phone keeps its reader on the old BLE
+/// channel until that channel ends; with no clean end it times out after 10 s
+/// ("Closed BlockingQueueStream"), and meanwhile nothing reads the Wi-Fi
+/// socket, so our writes stall. So the bridges close the prior channel
+/// *gracefully*: a socket-level DISCONNECTION control frame, a short grace,
+/// then hang up. These are its bytes after the 3-byte control "hash" 00 00 00:
+/// SocketControlFrame { type: DISCONNECTION }.
+pub(crate) const SOCKET_DISCONNECTION: [u8; 5] = [0, 0, 0, 0x08, 0x02];
+/// Grace between sending DISCONNECTION and dropping the link.
+pub(crate) const DISCONNECT_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+/// Backstop if the peer keeps an idle prior channel open.
+pub(crate) const PRIOR_CHANNEL_LINGER: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(crate) const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 

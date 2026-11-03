@@ -15,7 +15,6 @@ dbus = { version = "0.9", features = ["vendored"] }
 [dependencies]
 anyhow = "1.0"
 base64 = "0.22"
-btleplug = { version = "0.11", optional = true }
 bytes = "1.10"
 directories = "6.0"
 futures = "0.3"
@@ -55,7 +54,7 @@ prost-build = "0.13"
 
 [features]
 default = ["experimental"]
-experimental = ["bluer", "btleplug"]
+experimental = ["bluer"]
 
 
 [dev-dependencies]

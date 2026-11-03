@@ -17,7 +17,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-#[cfg(feature = "experimental")]
+#[cfg(all(feature = "experimental", target_os = "linux"))]
 use crate::hdl::BleListener;
 use crate::hdl::MDnsServer;
 use crate::manager::TcpServer;
@@ -172,16 +172,12 @@ impl RQS {
             info!("Bluetooth is off or unavailable: running Wi-Fi LAN only (no BLE discovery or no-network transfers)");
         }
 
-        // The btleplug "someone nearby is sharing" listener is off by default:
-        // running BlueZ discovery from two client libraries at once starved
-        // the bluer recipient scanner (0 events) and left BlueZ answering
-        // "operation already in progress", which broke sending over BLE.
-        // Its only job is the "turn on visibility" hint. Opt in with
-        // GUICKSHARE_BLE_LISTENER=on until it's rebuilt on bluer.
+        // "Someone nearby is sharing" listener (bluer). GUICKSHARE_BLE_LISTENER=off
+        // disables it.
         let listener_on = std::env::var("GUICKSHARE_BLE_LISTENER")
-            .map(|v| v.eq_ignore_ascii_case("on"))
-            .unwrap_or(false);
-        #[cfg(feature = "experimental")]
+            .map(|v| !v.eq_ignore_ascii_case("off"))
+            .unwrap_or(true);
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
         if ble_on && listener_on {
             if let Ok(ble) = BleListener::new(self.ble_sender.clone())
                 .await

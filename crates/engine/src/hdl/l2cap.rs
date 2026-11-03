@@ -343,6 +343,8 @@ async fn serve_weave_messages(
     let mut out_buf: Vec<u8> = Vec::new();
     let mut rbuf = [0u8; 2048];
     let mut pending_msg = first_msg;
+    // Set once the session has moved to Wi-Fi (its end of the duplex closed).
+    let mut linger_until: Option<tokio::time::Instant> = None;
 
     loop {
         // Process a message from the phone (the first one arrives pre-read).
@@ -366,9 +368,10 @@ async fn serve_weave_messages(
                 }
             } else if msg[..3] == SVC_HASH {
                 // The payload is the [u32 len][OfflineFrame] entry the
-                // inbound handler reads natively.
-                if local_wr.write_all(&msg[3..]).await.is_err() {
-                    break;
+                // inbound handler reads natively. After the move to Wi-Fi,
+                // stragglers are acked and dropped.
+                if linger_until.is_none() && local_wr.write_all(&msg[3..]).await.is_err() {
+                    linger_until = Some(tokio::time::Instant::now() + crate::hdl::PRIOR_CHANNEL_LINGER);
                 }
                 // Acknowledge the received bytes or the phone's sender stalls.
                 stream.write_all(&build_ack_frame(msg.len() - 3)).await?;
@@ -388,9 +391,29 @@ async fn serve_weave_messages(
                     None => break,
                 }
             }
-            r = local_rd.read(&mut rbuf) => {
+            _ = async {
+                match linger_until {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                debug!("{INNER_NAME}: phone kept the BLE link after the upgrade; closing it");
+                break;
+            }
+            r = local_rd.read(&mut rbuf), if linger_until.is_none() => {
                 match r {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        // Moved to Wi-Fi: end the BLE channel cleanly so the
+                        // phone switches its reader at once (see SOCKET_DISCONNECTION).
+                        let msg = crate::hdl::SOCKET_DISCONNECTION;
+                        let mut frame = Vec::with_capacity(4 + msg.len());
+                        frame.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+                        frame.extend_from_slice(&msg);
+                        let _ = stream.write_all(&frame).await;
+                        tokio::time::sleep(crate::hdl::DISCONNECT_GRACE).await;
+                        debug!("{INNER_NAME}: session moved on; sent DISCONNECTION on BLE");
+                        break;
+                    }
                     Ok(n) => {
                         out_buf.extend_from_slice(&rbuf[..n]);
                         loop {

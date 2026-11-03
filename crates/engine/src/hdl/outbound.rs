@@ -113,7 +113,13 @@ const BWU_OFFER_TIMEOUT: Duration = Duration::from_secs(6);
 const BWU_RETRY_WAIT: Duration = Duration::from_secs(15);
 /// A single chunk write that blocks this long means the peer stopped reading;
 /// abort cleanly instead of hanging the transfer (and the UI).
-const CHUNK_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long one chunk write may block before the peer counts as gone. After
+/// a channel switch, Android keeps its reader on the old BLE channel for a
+/// fixed ~10 s (GMS "Closed BlockingQueueStream" timeout, even after a clean
+/// DISCONNECTION), so writes legitimately block that long while the TCP buffer
+/// is full. 20 s was close enough to that to fail transfers intermittently;
+/// match the session idle watchdog instead.
+const CHUNK_WRITE_TIMEOUT: Duration = crate::hdl::IDLE_TIMEOUT;
 /// Payload chunk size over a pure-BLE link. Each file chunk becomes one
 /// length-prefixed frame on the L2CAP socket; a frame larger than the BLE MTU
 /// (~4 KB here) is never delivered/parsed by the phone — it accepts the

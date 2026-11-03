@@ -121,14 +121,50 @@ async fn connect(adapter: &Adapter, addr: Address) -> Result<Device, anyhow::Err
     Ok(dev)
 }
 
+/// Characteristics of *every* 0xFEF3 service. The phone hosts two instances
+/// with the same UUID: one with the advertisement slots, one with the weave
+/// socket. Taking only the first (whose order varies per connection) looked
+/// like a stale GATT cache: slots on one connection, weave on the next.
 async fn copresence_characteristics(dev: &Device) -> Result<Vec<Characteristic>, anyhow::Error> {
     let want = Uuid::from_u16(COPRESENCE_SERVICE);
+    let mut all = Vec::new();
     for s in dev.services().await? {
         if s.uuid().await? == want {
-            return Ok(s.characteristics().await?);
+            all.extend(s.characteristics().await?);
         }
     }
-    anyhow::bail!("no 0xFEF3 copresence service")
+    if all.is_empty() {
+        anyhow::bail!("no 0xFEF3 copresence service");
+    }
+    Ok(all)
+}
+
+/// Connects and returns the copresence characteristics, guaranteeing `need`
+/// are present. A quick reconnect can come up with a stale or partial view of
+/// the phone's private GATT table (seen for both the slot and the weave
+/// characteristics), so retry once on a fresh connection.
+async fn connect_with(
+    adapter: &Adapter,
+    addr: Address,
+    need: &[Uuid],
+) -> Result<(Device, Vec<Characteristic>), anyhow::Error> {
+    for attempt in 1..=2 {
+        let dev = connect(adapter, addr).await?;
+        let chars = copresence_characteristics(&dev).await.unwrap_or_default();
+        let mut have = Vec::new();
+        for c in &chars {
+            if let Ok(u) = c.uuid().await {
+                have.push(u);
+            }
+        }
+        if need.iter().all(|u| have.contains(u)) {
+            return Ok((dev, chars));
+        }
+        debug!("{INNER_NAME}: {addr}: missing characteristics on attempt {attempt} (have {have:?})");
+        let _ = dev.disconnect().await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    }
+    anyhow::bail!("{addr}: the phone's Quick Share GATT characteristics never appeared")
 }
 
 async fn find(chars: &[Characteristic], uuid: Uuid) -> Option<Characteristic> {
@@ -147,28 +183,7 @@ pub async fn read_advertisement(
     addr: Address,
     header: &V2Header,
 ) -> Result<ReceiverAdvert, anyhow::Error> {
-    let mut dev = connect(adapter, addr).await?;
-    // A quick reconnect can come up with a stale/empty view of the phone's
-    // private GATT table (slot characteristics missing). Retry once on a
-    // fresh connection before giving up.
-    let mut chars = copresence_characteristics(&dev).await.unwrap_or_default();
-    let has_slot = |chars: &Vec<Characteristic>| {
-        let chars = chars.clone();
-        async move { find(&chars, slot_uuid(0)).await.is_some() }
-    };
-    if !has_slot(&chars).await {
-        let mut uuids = Vec::new();
-        for c in &chars {
-            if let Ok(u) = c.uuid().await {
-                uuids.push(u.to_string());
-            }
-        }
-        debug!("{INNER_NAME}: {addr}: no slot characteristic (have {uuids:?}); reconnecting");
-        let _ = dev.disconnect().await;
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        dev = connect(adapter, addr).await?;
-        chars = copresence_characteristics(&dev).await?;
-    }
+    let (dev, chars) = connect_with(adapter, addr, &[slot_uuid(0)]).await?;
     let result = async {
         for slot in 0..header.num_slots.max(1) {
             let Some(c) = find(&chars, slot_uuid(slot)).await else { continue };
@@ -191,8 +206,9 @@ pub async fn read_advertisement(
 /// Opens the weave socket over GATT and returns a stream the outbound
 /// handshake can drive, exactly like the L2CAP dial does.
 pub async fn dial(adapter: &Adapter, addr: Address) -> Result<MigratableStream, anyhow::Error> {
-    let dev = connect(adapter, addr).await?;
-    match dial_inner(&dev, addr).await {
+    let need = [WEAVE_TO_PERIPHERAL.parse()?, WEAVE_FROM_PERIPHERAL.parse()?];
+    let (dev, chars) = connect_with(adapter, addr, &need).await?;
+    match dial_inner(&dev, addr, &chars).await {
         Ok(s) => Ok(s),
         Err(e) => {
             let _ = dev.disconnect().await;
@@ -201,12 +217,15 @@ pub async fn dial(adapter: &Adapter, addr: Address) -> Result<MigratableStream, 
     }
 }
 
-async fn dial_inner(dev: &Device, addr: Address) -> Result<MigratableStream, anyhow::Error> {
-    let chars = copresence_characteristics(dev).await?;
-    let to_peer = find(&chars, WEAVE_TO_PERIPHERAL.parse()?)
+async fn dial_inner(
+    dev: &Device,
+    addr: Address,
+    chars: &[Characteristic],
+) -> Result<MigratableStream, anyhow::Error> {
+    let to_peer = find(chars, WEAVE_TO_PERIPHERAL.parse()?)
         .await
         .ok_or_else(|| anyhow::anyhow!("{addr}: no weave write characteristic"))?;
-    let from_peer = find(&chars, WEAVE_FROM_PERIPHERAL.parse()?)
+    let from_peer = find(chars, WEAVE_FROM_PERIPHERAL.parse()?)
         .await
         .ok_or_else(|| anyhow::anyhow!("{addr}: no weave notify characteristic"))?;
     let mut notes = Box::pin(from_peer.notify().await?);
@@ -267,8 +286,19 @@ async fn shuttle(
     let mut reasm: Vec<u8> = Vec::new();
     let mut counter: u8 = 2; // request was 0, introduction 1
     let mut rbuf = [0u8; 4096];
+    // Set once the outbound session has moved to Wi-Fi (local side closed).
+    let mut linger_until: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {
+            _ = async {
+                match linger_until {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                debug!("{INNER_NAME}: phone kept the BLE link after the upgrade; closing it");
+                break;
+            }
             pkt = notes.next() => {
                 let Some(pkt) = pkt else { break };
                 if pkt.is_empty() { continue; }
@@ -288,10 +318,27 @@ async fn shuttle(
                     }
                     continue;
                 }
-                if local_wr.write_all(&msg[3..]).await.is_err() { break; }
+                if linger_until.is_none() && local_wr.write_all(&msg[3..]).await.is_err() {
+                    linger_until = Some(tokio::time::Instant::now() + crate::hdl::PRIOR_CHANNEL_LINGER);
+                }
             }
-            r = local_rd.read(&mut rbuf) => {
-                let n = match r { Ok(0) | Err(_) => break, Ok(n) => n };
+            r = local_rd.read(&mut rbuf), if linger_until.is_none() => {
+                let n = match r {
+                    // Moved to Wi-Fi: let the phone close the BLE link.
+                    Ok(0) => {
+                        // End the weave channel cleanly: the phone keeps its
+                        // reader on BLE until it ends (else a 10 s timeout during
+                        // which nothing reads Wi-Fi). See SOCKET_DISCONNECTION.
+                        let mut wp = vec![((counter & 0x07) << 4) | WEAVE_FIRST_BIT | WEAVE_LAST_BIT];
+                        wp.extend_from_slice(&crate::hdl::SOCKET_DISCONNECTION);
+                        let _ = to_peer.write(&wp).await;
+                        tokio::time::sleep(crate::hdl::DISCONNECT_GRACE).await;
+                        debug!("{INNER_NAME}: session moved on; sent DISCONNECTION");
+                        break;
+                    }
+                    Err(_) => break,
+                    Ok(n) => n,
+                };
                 out_buf.extend_from_slice(&rbuf[..n]);
                 while out_buf.len() >= 4 {
                     let len = u32::from_be_bytes([out_buf[0], out_buf[1], out_buf[2], out_buf[3]]) as usize;

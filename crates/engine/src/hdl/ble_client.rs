@@ -164,6 +164,27 @@ impl ReceiverAdvert {
 /// the first receiver seen. Each address is logged once so the duplicate-data
 /// stream doesn't flood the log. The caller owns the adapter, so discovery is
 /// stopped (the event stream dropped) before it connects.
+/// Advertisements read over GATT, keyed by the header's advertisement hash
+/// (`None` = hidden or undecodable). Shared by discovery and the send scan:
+/// the send can skip receivers already known to be someone else, and dial a
+/// known one without another GATT read (fewer back-to-back connections).
+static GATT_ADVERTS: std::sync::LazyLock<std::sync::Mutex<HashMap<[u8; 4], Option<ReceiverAdvert>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn cached_advert(hash: &[u8; 4]) -> Option<Option<ReceiverAdvert>> {
+    GATT_ADVERTS.lock().ok()?.get(hash).cloned()
+}
+
+fn cache_advert(hash: [u8; 4], advert: Option<ReceiverAdvert>) {
+    if let Ok(mut m) = GATT_ADVERTS.lock() {
+        m.insert(hash, advert);
+    }
+}
+
+fn name_matches(name: &str, want: Option<&str>) -> bool {
+    want.is_none_or(|w| name.to_lowercase().contains(&w.to_lowercase()))
+}
+
 /// A Quick Share v2 advert header (real advert behind GATT), if `bytes` is one.
 fn quick_share_header(bytes: &[u8]) -> Option<crate::hdl::V2Header> {
     crate::hdl::decode_v2_header(bytes).filter(|h| h.may_be_nearby_sharing())
@@ -249,9 +270,29 @@ pub async fn scan_once(
         let Some(bytes) = sd.get(&uuid) else { continue };
         let Some(advert) = decode_receiver_advert(bytes) else {
             if let Some(h) = quick_share_header(bytes) {
-                header_hit.get_or_insert((addr, h));
-                // Stop scanning: never open a GATT link with discovery live.
-                break;
+                match cached_advert(&h.advertisement_hash) {
+                    // Hidden, or someone else's device: keep looking.
+                    Some(None) => continue,
+                    Some(Some(a)) => {
+                        let name = a.name.clone().unwrap_or_default();
+                        if !name_matches(&name, want_name) {
+                            continue;
+                        }
+                        // Known receiver: dial straight away, no re-read.
+                        let addr_type = dev.address_type().await.unwrap_or(AddressType::LeRandom);
+                        if let Some(t) = a.into_target(addr, addr_type) {
+                            info!("{INNER_NAME}: GATT receiver {addr} (cached) name {name:?}");
+                            targets.insert(addr, t);
+                            break;
+                        }
+                        continue;
+                    }
+                    None => {
+                        header_hit.get_or_insert((addr, h));
+                        // Stop scanning: never open a GATT link with discovery live.
+                        break;
+                    }
+                }
             }
             continue;
         };
@@ -305,13 +346,13 @@ pub async fn scan_once(
             Ok(d) => d.address_type().await.unwrap_or(AddressType::LeRandom),
             Err(_) => AddressType::LeRandom,
         };
-        if let Some(t) = resolve_header(adapter, addr, addr_type, &h, true)
-            .await
-            .and_then(|a| a.into_target(addr, addr_type))
-        {
-            if want_name.is_none_or(|w| t.rdi.name.to_lowercase().contains(&w.to_lowercase())) {
+        let advert = resolve_header(adapter, addr, addr_type, &h, true).await;
+        cache_advert(h.advertisement_hash, advert.clone());
+        if let Some(t) = advert.and_then(|a| a.into_target(addr, addr_type)) {
+            if name_matches(&t.rdi.name, want_name) {
                 targets.insert(addr, t);
             } else if let Ok(dev) = adapter.device(addr) {
+                // Someone else's receiver; the next round skips it via the cache.
                 let _ = dev.disconnect().await;
             }
         }
@@ -326,11 +367,7 @@ pub async fn scan_once(
 
 /// Collects every visible receiver seen during a full `window` (unlike
 /// [`scan_once`], which stops at the first). Used by the discovery loop.
-async fn scan_all(
-    adapter: &Adapter,
-    window: Duration,
-    gatt_cache: &mut HashMap<[u8; 4], Option<ReceiverAdvert>>,
-) -> Result<Vec<BleTarget>, anyhow::Error> {
+async fn scan_all(adapter: &Adapter, window: Duration) -> Result<Vec<BleTarget>, anyhow::Error> {
     if let Err(e) = adapter
         .set_discovery_filter(DiscoveryFilter {
             transport: DiscoveryTransport::Le,
@@ -392,15 +429,15 @@ async fn scan_all(
     // the hash only changes with the content) after scanning has stopped.
     drop(events);
     for (hash, (addr, h)) in headers {
-        let advert = match gatt_cache.get(&hash) {
-            Some(cached) => cached.clone(),
+        let advert = match cached_advert(&hash) {
+            Some(cached) => cached,
             None => {
                 let addr_type = match adapter.device(addr) {
                     Ok(d) => d.address_type().await.unwrap_or(AddressType::LeRandom),
                     Err(_) => AddressType::LeRandom,
                 };
                 let a = resolve_header(adapter, addr, addr_type, &h, false).await;
-                gatt_cache.insert(hash, a.clone());
+                cache_advert(hash, a.clone());
                 a
             }
         };
@@ -464,12 +501,10 @@ pub async fn ble_discovery(sender: Sender<EndpointInfo>, ctk: CancellationToken)
     };
     let _ = adapter.set_powered(true).await;
     info!("{INNER_NAME}: BLE recipient discovery starting");
-    // Keep the btleplug "someone is sharing" listener off the air while we
-    // look for recipients. With both running discovery, this (bluer) scanner
-    // got no device events at all (verified: 0 vs 64-107 per 15 s alone).
+    // Keep the "someone is sharing" listener off the air while we look for
+    // recipients: two discovery loops at once collide on the adapter.
     let _quiet = crate::hdl::BleScanSuppressor::new();
 
-    let mut gatt_cache: HashMap<[u8; 4], Option<ReceiverAdvert>> = HashMap::new();
     loop {
         if ctk.is_cancelled() {
             break;
@@ -480,7 +515,7 @@ pub async fn ble_discovery(sender: Sender<EndpointInfo>, ctk: CancellationToken)
                 _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
             }
         }
-        match scan_all(&adapter, DISCOVERY_WINDOW, &mut gatt_cache).await {
+        match scan_all(&adapter, DISCOVERY_WINDOW).await {
             Ok(found) => {
                 for t in found {
                     let _ = sender.send(EndpointInfo {

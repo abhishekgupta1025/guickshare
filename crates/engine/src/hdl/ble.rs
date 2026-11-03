@@ -1,18 +1,24 @@
+//! "Someone nearby is sharing" listener.
+//!
+//! Watches for the 0xFE2C beacon a phone broadcasts while its Quick Share
+//! sheet is open, and pokes the mDNS server (which can become temporarily
+//! visible) and the UI ("turn on visibility to receive").
+//!
+//! Built on bluer, like every other BLE component. It used to use btleplug;
+//! two client libraries running BlueZ discovery in one process starved the
+//! bluer recipient scanner (0 device events vs 64-107 alone) and left BlueZ
+//! answering "operation already in progress", which broke sending over BLE.
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
-use anyhow::anyhow;
-use btleplug::api::{
-    AddressType, Central, CentralEvent, Manager as _, Peripheral as _, ScanFilter,
-};
-use btleplug::platform::{Adapter, Manager};
+use bluer::{Adapter, AdapterEvent, AddressType, DiscoveryFilter, DiscoveryTransport, Uuid, UuidExt};
 use futures::stream::StreamExt;
 use tokio::sync::broadcast::Sender;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use uuid::{Uuid, uuid};
 
-const SERVICE_UUID_SHARING: Uuid = uuid!("0000fe2c-0000-1000-8000-00805f9b34fb");
+const SERVICE_UUID_SHARING: u16 = 0xFE2C;
 
 const INNER_NAME: &str = "BleListener";
 
@@ -33,9 +39,10 @@ const INNER_NAME: &str = "BleListener";
 // limit below.
 const SCAN_WINDOW: Duration = Duration::from_secs(3);
 const SCAN_PAUSE: Duration = Duration::from_secs(7);
-/// Hard cap on any single D-Bus round-trip. The BLE D-Bus client machinery
-/// wedged silently once, taking the whole stack quiet with it -- an unbounded
-/// await here would freeze the listener loop for good.
+/// How often an open window checks whether it should yield the radio.
+const YIELD_CHECK: Duration = Duration::from_millis(500);
+/// Hard cap on any single D-Bus round-trip: an unbounded await on a wedged
+/// BlueZ call would freeze the listener loop for good.
 const DBUS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Quick Share seems to emit an LE advert every 10 seconds, so don't alert more
@@ -43,11 +50,12 @@ const DBUS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const ALERT_RATE_LIMIT: Duration = Duration::from_secs(10);
 
 /// Number of things currently asking us to stay off the air (an in-progress
-/// GATT session, an outgoing-share advertisement, ...).
+/// GATT session, an outgoing-share advertisement, a recipient scan, ...).
 static SCAN_SUPPRESSORS: AtomicUsize = AtomicUsize::new(0);
 
-/// Suppresses BLE scanning for as long as it is held, so that the advertising
-/// and connection work the radio is busy with gets the whole antenna.
+/// Suppresses this listener's scanning for as long as it is held, so that the
+/// advertising, connection or other scan the radio is busy with gets the
+/// whole antenna.
 #[derive(Debug)]
 pub struct BleScanSuppressor(());
 
@@ -81,142 +89,87 @@ pub struct BleListener {
 
 impl BleListener {
     pub async fn new(sender: Sender<()>) -> Result<Self, anyhow::Error> {
-        let manager = Manager::new().await?;
-        let adapters = manager.adapters().await?;
-        if adapters.is_empty() {
-            return Err(anyhow!("no bluetooth adapter"));
-        }
-
-        Ok(Self {
-            adapter: adapters[0].clone(),
-            sender,
-        })
+        let session = bluer::Session::new().await?;
+        let adapter = session.default_adapter().await?;
+        Ok(Self { adapter, sender })
     }
 
     pub async fn run(self, ctk: CancellationToken) -> Result<(), anyhow::Error> {
         info!("{INNER_NAME}: service starting");
-
-        let mut events = self.adapter.events().await?;
-        // Filter on the NearyShare/QuickShare services UUID
-
-        // Not using the ScanFilter here to filter out advertisements
-        // not matching the Nearby Share service UUID, it seems to
-        // exclude Nearby Share advertisements despite its UUID being
-        // in the filter.
-        //
-        // Perhaps broken?
-        //
-        // ...The filtering is being done only here now.
-
-        let mut last_alert: SystemTime = SystemTime::UNIX_EPOCH;
-        let mut scanning = false;
-        // Fires immediately, which opens the first scan window.
-        let mut phase_deadline = Instant::now();
+        let mut last_alert = SystemTime::UNIX_EPOCH;
 
         loop {
-            // While a window is open, wake early every 500ms so a suppressor
-            // appearing mid-window (a slot-0 fetch or weave session starting)
-            // aborts the scan immediately instead of at the window's end.
-            let wake = if scanning {
-                phase_deadline.min(Instant::now() + Duration::from_millis(500))
-            } else {
-                phase_deadline
-            };
+            // Pause between windows (and skip a window entirely while the radio
+            // is needed elsewhere).
             tokio::select! {
-                _ = ctk.cancelled() => {
-                    info!("{INNER_NAME}: tracker cancelled, breaking");
-                    break;
-                }
-                _ = tokio::time::sleep_until(wake) => {
-                    if scanning && Instant::now() < phase_deadline && !scanning_suppressed() {
-                        // Mid-window early check: nothing changed, keep going.
-                        continue;
-                    }
-                    if scanning {
-                        match tokio::time::timeout(DBUS_CALL_TIMEOUT, self.adapter.stop_scan()).await {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => debug!("{INNER_NAME}: couldn't stop the scan: {e}"),
-                            Err(_) => debug!("{INNER_NAME}: stop-scan timed out"),
-                        }
-                        scanning = false;
-                        phase_deadline = Instant::now() + SCAN_PAUSE;
-                    } else if scanning_suppressed() {
-                        // Something else needs the radio; skip this window.
-                        phase_deadline = Instant::now() + SCAN_PAUSE;
-                    } else if self.phone_connected().await {
-                        // A phone is connected to us -- almost certainly a
-                        // Quick Share GATT fetch or transfer in flight. Scan
-                        // windows were measured stretching its ATT round-trips
-                        // from ~30ms to ~370ms, enough to blow the phone-side
-                        // fetch timeout, so stay off the air until it's done.
-                        phase_deadline = Instant::now() + SCAN_PAUSE;
-                    } else {
-                        match tokio::time::timeout(
-                            DBUS_CALL_TIMEOUT,
-                            self.adapter.start_scan(ScanFilter::default()),
-                        )
-                        .await
-                        {
-                            Ok(Ok(())) => {
-                                scanning = true;
-                                phase_deadline = Instant::now() + SCAN_WINDOW;
-                            }
-                            Ok(Err(e)) => {
-                                warn!("{INNER_NAME}: couldn't start the scan: {e}");
-                                phase_deadline = Instant::now() + SCAN_PAUSE;
-                            }
-                            Err(_) => {
-                                warn!("{INNER_NAME}: start-scan timed out");
-                                phase_deadline = Instant::now() + SCAN_PAUSE;
-                            }
-                        }
-                    }
-                }
-                Some(e) = events.next() => {
-                    match e {
-                        CentralEvent::ServiceDataAdvertisement { id, service_data } => {
-                            // Sanity check as per: https://github.com/Martichou/rquickshare/issues/74
-                            // Seems like the filtering is not enough, so we'll add a check before
-                            // proceeding with the service_data.
-                            if let Some(service_data) = service_data.get(&SERVICE_UUID_SHARING) {
-                                if self.alert(&mut last_alert) {
-                                    debug!("{INNER_NAME}: A device ({id}) is sharing ({}) nearby", hex::encode(service_data));
-                                }
-                            }
-                        },
-                        CentralEvent::DeviceDiscovered(id) => {
-                            // BlueZ reports the first advertisement of a device
-                            // it isn't already caching through InterfacesAdded,
-                            // which btleplug turns into DeviceDiscovered and
-                            // *not* into a ServiceDataAdvertisement. Every scan
-                            // window that follows a cache eviction would
-                            // otherwise drop its first beacon, so read the
-                            // service data off the peripheral instead.
-                            let Ok(peripheral) = self.adapter.peripheral(&id).await else {
-                                continue;
-                            };
-                            let Ok(Some(props)) = peripheral.properties().await else {
-                                continue;
-                            };
-                            if let Some(service_data) = props.service_data.get(&SERVICE_UUID_SHARING) {
-                                if self.alert(&mut last_alert) {
-                                    debug!("{INNER_NAME}: A device ({id}) is sharing ({}) nearby", hex::encode(service_data));
-                                }
-                            }
-                        },
-                        // Not interesting for us
-                        _ => {
-                            // trace!("{INNER_NAME}: Another CentralEvent got the same services: {:?}", e);
-                        }
-                    }
-                }
+                _ = ctk.cancelled() => break,
+                _ = tokio::time::sleep(SCAN_PAUSE) => {}
+            }
+            if scanning_suppressed() || self.phone_connected().await {
+                // Something else needs the radio, or a phone is connected to us
+                // (a Quick Share GATT fetch or transfer in flight: scan windows
+                // stretched its ATT round-trips from ~30 ms to ~370 ms, enough to
+                // blow the phone-side fetch timeout).
+                continue;
+            }
+            if let Err(e) = self.scan_window(&ctk, &mut last_alert).await {
+                debug!("{INNER_NAME}: scan window failed: {e}");
+            }
+            if ctk.is_cancelled() {
+                break;
             }
         }
+        info!("{INNER_NAME}: tracker cancelled, breaking");
+        Ok(())
+    }
 
-        if scanning {
-            let _ = self.adapter.stop_scan().await;
+    /// One scan window. Discovery stops when the event stream is dropped.
+    async fn scan_window(
+        &self,
+        ctk: &CancellationToken,
+        last_alert: &mut SystemTime,
+    ) -> Result<(), anyhow::Error> {
+        let filter = DiscoveryFilter {
+            transport: DiscoveryTransport::Le,
+            duplicate_data: true,
+            ..Default::default()
+        };
+        // Best-effort: BlueZ rejects a filter change while a previous
+        // discovery is still winding down; the previous filter is the same.
+        let _ = tokio::time::timeout(DBUS_CALL_TIMEOUT, self.adapter.set_discovery_filter(filter)).await;
+        let mut events = tokio::time::timeout(
+            DBUS_CALL_TIMEOUT,
+            self.adapter.discover_devices_with_changes(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("start-discovery timed out"))??;
+
+        let sharing = Uuid::from_u16(SERVICE_UUID_SHARING);
+        let deadline = Instant::now() + SCAN_WINDOW;
+        loop {
+            let ev = tokio::select! {
+                _ = ctk.cancelled() => break,
+                _ = tokio::time::sleep_until(deadline) => break,
+                // Yield promptly if a suppressor appears mid-window (a slot-0
+                // fetch, weave session, or recipient scan starting).
+                _ = tokio::time::sleep(YIELD_CHECK) => {
+                    if scanning_suppressed() { break; }
+                    continue;
+                }
+                ev = events.next() => match ev { Some(e) => e, None => break },
+            };
+            // `discover_devices_with_changes` re-emits DeviceAdded whenever a
+            // known device's properties (its service data) change, so this also
+            // catches a beacon from a device BlueZ already had cached.
+            let AdapterEvent::DeviceAdded(addr) = ev else { continue };
+            let Ok(dev) = self.adapter.device(addr) else { continue };
+            let Ok(Some(sd)) = dev.service_data().await else { continue };
+            if let Some(data) = sd.get(&sharing)
+                && self.alert(last_alert)
+            {
+                debug!("{INNER_NAME}: A device ({addr}) is sharing ({}) nearby", hex::encode(data));
+            }
         }
-
         Ok(())
     }
 
@@ -227,27 +180,21 @@ impl BleListener {
     /// (mice, pads) read 0b11 there and public-address devices are excluded by
     /// the type, so neither keeps this true while idle-connected.
     async fn phone_connected(&self) -> bool {
-        // Bounded as a whole: on a wedged D-Bus round-trip, "no phone" and a
-        // normal scan window beat freezing the listener loop forever.
         tokio::time::timeout(DBUS_CALL_TIMEOUT, self.phone_connected_inner())
             .await
             .unwrap_or(false)
     }
 
     async fn phone_connected_inner(&self) -> bool {
-        let Ok(peripherals) = self.adapter.peripherals().await else {
+        let Ok(addrs) = self.adapter.device_addresses().await else {
             return false;
         };
-        for peripheral in peripherals {
-            if !matches!(peripheral.is_connected().await, Ok(true)) {
+        for addr in addrs {
+            let Ok(dev) = self.adapter.device(addr) else { continue };
+            if !dev.is_connected().await.unwrap_or(false) {
                 continue;
             }
-            let Ok(Some(props)) = peripheral.properties().await else {
-                continue;
-            };
-            if props.address_type == Some(AddressType::Random)
-                && props.address.into_inner()[0] & 0xC0 == 0x40
-            {
+            if dev.address_type().await.ok() == Some(AddressType::LeRandom) && addr.0[0] & 0xC0 == 0x40 {
                 return true;
             }
         }
@@ -263,10 +210,9 @@ impl BleListener {
         if matches!(now.duration_since(*last_alert), Ok(d) if d <= ALERT_RATE_LIMIT) {
             return false;
         }
-
         *last_alert = now;
-        // The only receiver is the mDNS server; if it's gone there's nothing to
-        // poke, but that's no reason to tear the listener down.
+        // The only receivers are the mDNS server and the UI; if they're gone
+        // there's nothing to poke, but that's no reason to stop listening.
         self.sender.send(()).is_ok()
     }
 }

@@ -443,11 +443,22 @@ async fn weave_session_inner(
     let mut send_counter: u8 = 2; // conn-confirm was 0, our introduction 1
     let mut rbuf = [0u8; 2048];
     let mut last_activity = Instant::now();
+    // Set once the session has moved to Wi-Fi (its end of the duplex closed).
+    let mut linger_until: Option<Instant> = None;
 
     loop {
         tokio::select! {
             _ = ctk.cancelled() => {
                 debug!("{INNER_NAME}: weave: superseded by a new connection, closing");
+                break;
+            }
+            _ = async {
+                match linger_until {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                debug!("{INNER_NAME}: weave: phone kept the link after the upgrade; closing it");
                 break;
             }
             _ = tokio::time::sleep(LIVENESS_TICK) => {
@@ -518,13 +529,24 @@ async fn weave_session_inner(
                     inner.len(),
                     hex::encode(&msg[..3])
                 );
-                if weave_wr.write_all(inner).await.is_err() {
-                    break;
+                if linger_until.is_none() && weave_wr.write_all(inner).await.is_err() {
+                    linger_until = Some(Instant::now() + crate::hdl::PRIOR_CHANNEL_LINGER);
                 }
             }
-            r = weave_rd.read(&mut rbuf) => {
+            r = weave_rd.read(&mut rbuf), if linger_until.is_none() => {
                 match r {
-                    Ok(0) => break, // inbound closed
+                    // Inbound moved to Wi-Fi (or ended): don't hang up on the
+                    // phone mid-switch; let it close the link.
+                    Ok(0) => {
+                        // Moved to Wi-Fi: end the weave channel cleanly so the
+                        // phone switches its reader at once (see SOCKET_DISCONNECTION).
+                        let mut wp = vec![((send_counter & 0x07) << 4) | WEAVE_FIRST_BIT | WEAVE_LAST_BIT];
+                        wp.extend_from_slice(&crate::hdl::SOCKET_DISCONNECTION);
+                        let _ = notifier.notify(wp).await;
+                        tokio::time::sleep(crate::hdl::DISCONNECT_GRACE).await;
+                        debug!("{INNER_NAME}: weave: session moved on; sent DISCONNECTION");
+                        break;
+                    }
                     Ok(n) => {
                         last_activity = Instant::now();
                         out_buf.extend_from_slice(&rbuf[..n]);
