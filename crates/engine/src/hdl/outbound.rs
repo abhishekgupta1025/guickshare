@@ -1286,9 +1286,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                         .upgrade_path_info
                         .as_ref()
                         .and_then(|u| u.upgrade_path_request.as_ref());
-                    let has_wifi_direct = request
-                        .map(|r| r.mediums.iter().any(|m| *m == UpMedium::WifiDirect as i32))
-                        .unwrap_or(false);
+                    let lists = |medium: UpMedium| {
+                        request
+                            .map(|r| r.mediums.iter().any(|m| *m == medium as i32))
+                            .unwrap_or(false)
+                    };
+                    // What we host is a plain NetworkManager access point. A
+                    // phone told it's WIFI_DIRECT joins with real Wi-Fi P2P,
+                    // which an AP doesn't speak (Galaxy S22 Ultra: WifiP2pService
+                    // connect -> CONNECT_TO_NETWORK_FAILED). Label it a hotspot
+                    // whenever the phone accepts that; Wi-Fi Direct only as a
+                    // fallback for phones that don't list WIFI_HOTSPOT.
+                    let has_wifi_direct =
+                        lists(UpMedium::WifiDirect) && !lists(UpMedium::WifiHotspot);
                     let phone_role = request
                         .and_then(|r| r.medium_meta_data.as_ref())
                         .and_then(|m| m.medium_role.as_ref());

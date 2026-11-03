@@ -53,6 +53,7 @@ async fn main() {
             }
             send(&name, files, &to, args.iter().any(|a| a == "--ble"), secs).await
         }
+        "blescan" => blescan(secs, args.iter().any(|a| a == "--nudge")).await,
         "receive" => {
             let dir = flag("--dir").map(PathBuf::from);
             let decision = if args.iter().any(|a| a == "--decline") {
@@ -226,4 +227,88 @@ async fn follow(
             _ => {}
         }
     }
+}
+
+/// Isolated BLE probe: only bluer discovery (optionally plus the Fast Init
+/// nudge), printing every 0xFEF3 service-data update. Separates "the radio /
+/// BlueZ doesn't see it" from "our scanner doesn't surface it".
+async fn blescan(secs: u64, nudge: bool) -> i32 {
+    use futures::StreamExt;
+    let session = bluer::Session::new().await.expect("bluez session");
+    let adapter = session.default_adapter().await.expect("adapter");
+    let ctk = tokio_util::sync::CancellationToken::new();
+    if nudge {
+        let adv = rqs_lib::hdl::BleAdvertiser::new().await.expect("advertiser");
+        let c = ctk.clone();
+        tokio::spawn(async move { let _ = adv.run(c).await; });
+        println!("NUDGE fast-init advertising on");
+    }
+    if let Err(e) = adapter
+        .set_discovery_filter(bluer::DiscoveryFilter {
+            transport: bluer::DiscoveryTransport::Le,
+            duplicate_data: true,
+            ..Default::default()
+        })
+        .await
+    {
+        println!("FILTER error: {e}");
+    }
+    let mut events = adapter.discover_devices_with_changes().await.expect("discover");
+    let uuid = <bluer::Uuid as bluer::UuidExt>::from_u16(0xFEF3);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    let (mut total, mut fef3) = (0u32, 0u32);
+    loop {
+        let ev = tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => break,
+            ev = events.next() => match ev { Some(e) => e, None => { println!("STREAM ended"); break } },
+        };
+        total += 1;
+        let bluer::AdapterEvent::DeviceAdded(addr) = ev else { continue };
+        let Ok(dev) = adapter.device(addr) else { continue };
+        // Wide mode: everything from nearby devices, to find adverts that
+        // don't carry 0xFEF3 service data (e.g. a header + GATT advert).
+        if std::env::var("QS_WIDE").is_ok() {
+            let rssi = dev.rssi().await.ok().flatten().unwrap_or(-127);
+            if rssi > -65 {
+                let uuids = dev.uuids().await.ok().flatten().unwrap_or_default();
+                let sd = dev.service_data().await.ok().flatten().unwrap_or_default();
+                let md = dev.manufacturer_data().await.ok().flatten().unwrap_or_default();
+                let conn = dev.is_connected().await.unwrap_or(false);
+                let short = |u: &bluer::Uuid| u.to_string()[4..8].to_string();
+                let sds: Vec<String> = sd.iter().map(|(k, v)| format!("{}={}", short(k), hex::encode(v))).collect();
+                let mds: Vec<String> = md.iter().map(|(k, v)| format!("{k:04x}={}", hex::encode(v))).collect();
+                let us: Vec<String> = uuids.iter().map(short).collect();
+                println!("WIDE {addr} rssi={rssi} uuids={us:?} sd={sds:?} md={mds:?} conn={conn}");
+            }
+        }
+        if let Ok(Some(sd)) = dev.service_data().await
+            && let Some(b) = sd.get(&uuid)
+            && let Some(h) = rqs_lib::hdl::decode_v2_header(b)
+            && h.may_be_nearby_sharing()
+            && std::env::var("QS_GATT").is_ok()
+        {
+            println!("HEADER {addr} {h:?}");
+            drop(events); // never connect while discovery is live
+            match rqs_lib::hdl::read_gatt_advertisement(&adapter, addr, &h).await {
+                Ok(a) => println!("GATT-ADVERT {addr} endpoint={} name={:?} visible={} psm={:?}",
+                    String::from_utf8_lossy(&a.endpoint_id), a.name, a.visible, a.psm),
+                Err(e) => println!("GATT-ERROR {addr}: {e}"),
+            }
+            ctk.cancel();
+            return 0;
+        }
+        if let Ok(Some(sd)) = dev.service_data().await
+            && let Some(b) = sd.get(&uuid)
+        {
+            fef3 += 1;
+            let rssi = dev.rssi().await.ok().flatten();
+            let decoded = rqs_lib::hdl::decode_receiver_advert(b)
+                .map(|a| format!("visible={} name={:?} psm={:?}", a.visible, a.name, a.psm))
+                .unwrap_or_else(|| "undecodable".into());
+            println!("FEF3 {addr} rssi={rssi:?} {} [{decoded}]", hex::encode(b));
+        }
+    }
+    ctk.cancel();
+    println!("EVENTS total={total} fef3={fef3}");
+    0
 }

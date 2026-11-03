@@ -172,8 +172,17 @@ impl RQS {
             info!("Bluetooth is off or unavailable: running Wi-Fi LAN only (no BLE discovery or no-network transfers)");
         }
 
+        // The btleplug "someone nearby is sharing" listener is off by default:
+        // running BlueZ discovery from two client libraries at once starved
+        // the bluer recipient scanner (0 events) and left BlueZ answering
+        // "operation already in progress", which broke sending over BLE.
+        // Its only job is the "turn on visibility" hint. Opt in with
+        // GUICKSHARE_BLE_LISTENER=on until it's rebuilt on bluer.
+        let listener_on = std::env::var("GUICKSHARE_BLE_LISTENER")
+            .map(|v| v.eq_ignore_ascii_case("on"))
+            .unwrap_or(false);
         #[cfg(feature = "experimental")]
-        if ble_on {
+        if ble_on && listener_on {
             if let Ok(ble) = BleListener::new(self.ble_sender.clone())
                 .await
                 .inspect_err(|err| warn!("BleListener: {}", err))

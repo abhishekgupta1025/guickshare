@@ -332,7 +332,7 @@ fn fmix64(mut k: u64) -> u64 {
 
 /// The five bit positions an element sets/tests in an `nbits`-wide Bloom filter,
 /// per Nearby's `BloomFilter::GetHashes` (5 reps over the murmur low-64 halves).
-fn bloom_positions(element: &[u8], nbits: usize) -> [usize; 5] {
+pub(crate) fn bloom_positions(element: &[u8], nbits: usize) -> [usize; 5] {
     let low = murmur3_x64_128_low(element);
     let hash1 = (low & 0xffff_ffff) as u32 as i32;
     let hash2 = ((low >> 32) & 0xffff_ffff) as u32 as i32;

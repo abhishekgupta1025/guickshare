@@ -28,6 +28,10 @@ mod migratable;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 pub use migratable::*;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
+mod gatt_client;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub use gatt_client::{V2Header, decode_v2_header, read_advertisement as read_gatt_advertisement, dial as dial_gatt};
+#[cfg(all(feature = "experimental", target_os = "linux"))]
 mod ble_client;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 pub use ble_client::*;

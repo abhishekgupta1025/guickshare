@@ -222,6 +222,8 @@ impl TcpServer {
         // transient (BlueZ mid-wind-down after the scan), not proof the
         // address is dead -- the very same address often connects on the
         // next, settled attempt.
+        // Pause recipient discovery for the scan + dial (see BleSendGuard).
+        let _send_guard = crate::hdl::BleSendGuard::new();
         let mut tried: Vec<bluer::Address> = Vec::new();
         let mut connected = None;
         let mut last_err: Option<anyhow::Error> = None;

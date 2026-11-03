@@ -59,7 +59,9 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct BleTarget {
     pub addr: Address,
     pub addr_type: AddressType,
-    pub psm: u16,
+    /// L2CAP channel; `None` means connect over the GATT weave socket
+    /// (phones whose v2 advert header carries PSM 0, e.g. Samsung/Android 16).
+    pub psm: Option<u16>,
     /// The 4-byte Nearby endpoint id from the advertisement.
     pub endpoint_id: [u8; 4],
     /// Device name + type parsed from the advertisement's endpoint_info.
@@ -144,7 +146,7 @@ impl ReceiverAdvert {
         Some(BleTarget {
             addr,
             addr_type,
-            psm: self.psm?,
+            psm: self.psm,
             endpoint_id: self.endpoint_id,
             rdi: RemoteDeviceInfo {
                 name: self.name.unwrap_or_else(|| addr.to_string()),
@@ -162,11 +164,45 @@ impl ReceiverAdvert {
 /// the first receiver seen. Each address is logged once so the duplicate-data
 /// stream doesn't flood the log. The caller owns the adapter, so discovery is
 /// stopped (the event stream dropped) before it connects.
+/// A Quick Share v2 advert header (real advert behind GATT), if `bytes` is one.
+fn quick_share_header(bytes: &[u8]) -> Option<crate::hdl::V2Header> {
+    crate::hdl::decode_v2_header(bytes).filter(|h| h.may_be_nearby_sharing())
+}
+
+/// Reads a header-only receiver's advertisement over GATT. Hidden (contacts
+/// only) receivers are dropped. `keep` leaves the link up for an immediate dial.
+async fn resolve_header(
+    adapter: &Adapter,
+    addr: Address,
+    addr_type: AddressType,
+    header: &crate::hdl::V2Header,
+    keep: bool,
+) -> Option<ReceiverAdvert> {
+    let result = crate::hdl::read_gatt_advertisement(adapter, addr, header).await;
+    let disconnect = !keep || !matches!(&result, Ok(a) if a.visible);
+    if disconnect && let Ok(dev) = adapter.device(addr) {
+        let _ = dev.disconnect().await;
+    }
+    match result {
+        Ok(a) if a.visible => {
+            info!("{INNER_NAME}: GATT receiver {addr} ({addr_type}) name {:?}", a.name);
+            Some(a)
+        }
+        Ok(_) => None,
+        Err(e) => {
+            debug!("{INNER_NAME}: GATT advert read from {addr} failed: {e}");
+            None
+        }
+    }
+}
+
 pub async fn scan_once(
     adapter: &Adapter,
     timeout: Duration,
     want_name: Option<&str>,
 ) -> Result<Vec<BleTarget>, anyhow::Error> {
+    // See ble_discovery: the other scanner starves this one.
+    let _quiet = crate::hdl::BleScanSuppressor::new();
     // Best-effort: BlueZ rejects a filter change while a previous discovery is
     // still winding down (rapid re-scans). The prior filter is already LE, so
     // proceeding is fine.
@@ -193,6 +229,7 @@ pub async fn scan_once(
     // a live RSSI is currently on the air; cache ghosts are kept only as a
     // deadline fallback when nothing live shows up.
     let mut ghost: Option<BleTarget> = None;
+    let mut header_hit: Option<(Address, crate::hdl::V2Header)> = None;
 
     loop {
         let ev = tokio::select! {
@@ -211,9 +248,20 @@ pub async fn scan_once(
         };
         let Some(bytes) = sd.get(&uuid) else { continue };
         let Some(advert) = decode_receiver_advert(bytes) else {
+            if let Some(h) = quick_share_header(bytes) {
+                header_hit.get_or_insert((addr, h));
+                // Stop scanning: never open a GATT link with discovery live.
+                break;
+            }
             continue;
         };
         if !advert.visible {
+            continue;
+        }
+        // A PSM-less advert in service data is the phone's *fast* beacon,
+        // which is not connectable (Android logs isConnectable=false). Only
+        // its v2 header advert (handled above) can be dialled over GATT.
+        if advert.psm.is_none() {
             continue;
         }
         let addr_type = dev.address_type().await.unwrap_or(AddressType::LeRandom);
@@ -227,7 +275,7 @@ pub async fn scan_once(
             let live = dev.rssi().await.ok().flatten().is_some();
             if logged.insert(addr) {
                 info!(
-                    "{INNER_NAME}: receiver {} ({}) psm {} name {:?}{}",
+                    "{INNER_NAME}: receiver {} ({}) psm {:?} name {:?}{}",
                     addr,
                     addr_type,
                     t.psm,
@@ -249,6 +297,25 @@ pub async fn scan_once(
         }
     }
 
+    drop(events);
+    if targets.is_empty()
+        && let Some((addr, h)) = header_hit
+    {
+        let addr_type = match adapter.device(addr) {
+            Ok(d) => d.address_type().await.unwrap_or(AddressType::LeRandom),
+            Err(_) => AddressType::LeRandom,
+        };
+        if let Some(t) = resolve_header(adapter, addr, addr_type, &h, true)
+            .await
+            .and_then(|a| a.into_target(addr, addr_type))
+        {
+            if want_name.is_none_or(|w| t.rdi.name.to_lowercase().contains(&w.to_lowercase())) {
+                targets.insert(addr, t);
+            } else if let Ok(dev) = adapter.device(addr) {
+                let _ = dev.disconnect().await;
+            }
+        }
+    }
     if targets.is_empty() {
         if let Some(g) = ghost {
             targets.insert(g.addr, g);
@@ -259,7 +326,11 @@ pub async fn scan_once(
 
 /// Collects every visible receiver seen during a full `window` (unlike
 /// [`scan_once`], which stops at the first). Used by the discovery loop.
-async fn scan_all(adapter: &Adapter, window: Duration) -> Result<Vec<BleTarget>, anyhow::Error> {
+async fn scan_all(
+    adapter: &Adapter,
+    window: Duration,
+    gatt_cache: &mut HashMap<[u8; 4], Option<ReceiverAdvert>>,
+) -> Result<Vec<BleTarget>, anyhow::Error> {
     if let Err(e) = adapter
         .set_discovery_filter(DiscoveryFilter {
             transport: DiscoveryTransport::Le,
@@ -274,6 +345,7 @@ async fn scan_all(adapter: &Adapter, window: Duration) -> Result<Vec<BleTarget>,
     let uuid = Uuid::from_u16(QS_SERVICE_UUID);
     let deadline = Instant::now() + window;
     let mut targets: HashMap<Address, BleTarget> = HashMap::new();
+    let mut headers: HashMap<[u8; 4], (Address, crate::hdl::V2Header)> = HashMap::new();
 
     loop {
         let ev = tokio::select! {
@@ -294,7 +366,11 @@ async fn scan_all(adapter: &Adapter, window: Duration) -> Result<Vec<BleTarget>,
         let Some(bytes) = sd.get(&uuid) else { continue };
         trace!("{INNER_NAME}: 0xFEF3 from {addr}: {}", hex::encode(bytes));
         let Some(advert) = decode_receiver_advert(bytes) else {
-            debug!("{INNER_NAME}: undecodable 0xFEF3 advert from {addr}: {}", hex::encode(bytes));
+            if let Some(h) = quick_share_header(bytes) {
+                headers.entry(h.advertisement_hash).or_insert((addr, h));
+            } else {
+                debug!("{INNER_NAME}: undecodable 0xFEF3 advert from {addr}: {}", hex::encode(bytes));
+            }
             continue;
         };
         debug!(
@@ -311,7 +387,56 @@ async fn scan_all(adapter: &Adapter, window: Duration) -> Result<Vec<BleTarget>,
             targets.insert(addr, t);
         }
     }
+    // Header-only receivers: their advert lives behind GATT. Read each new
+    // advertisement once (keyed by its hash; the phone's address rotates but
+    // the hash only changes with the content) after scanning has stopped.
+    drop(events);
+    for (hash, (addr, h)) in headers {
+        let advert = match gatt_cache.get(&hash) {
+            Some(cached) => cached.clone(),
+            None => {
+                let addr_type = match adapter.device(addr) {
+                    Ok(d) => d.address_type().await.unwrap_or(AddressType::LeRandom),
+                    Err(_) => AddressType::LeRandom,
+                };
+                let a = resolve_header(adapter, addr, addr_type, &h, false).await;
+                gatt_cache.insert(hash, a.clone());
+                a
+            }
+        };
+        if let Some(t) = advert.and_then(|a| a.into_target(addr, AddressType::LeRandom)) {
+            targets.insert(addr, t);
+        }
+    }
     Ok(targets.into_values().collect())
+}
+
+/// Outgoing BLE sends in progress. Recipient discovery pauses while any is:
+/// its scans and GATT advert reads otherwise collide on the adapter with the
+/// send's own scan and connect (observed: "GATT connect timed out" from
+/// discovery while the send's scan kept missing the phone).
+static SENDS_IN_PROGRESS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Held for the duration of an outgoing BLE scan + dial.
+pub struct BleSendGuard(());
+impl BleSendGuard {
+    pub fn new() -> Self {
+        SENDS_IN_PROGRESS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(())
+    }
+}
+impl Default for BleSendGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Drop for BleSendGuard {
+    fn drop(&mut self) {
+        SENDS_IN_PROGRESS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+fn send_in_progress() -> bool {
+    SENDS_IN_PROGRESS.load(std::sync::atomic::Ordering::SeqCst) > 0
 }
 
 const DISCOVERY_WINDOW: Duration = Duration::from_secs(3);
@@ -339,12 +464,23 @@ pub async fn ble_discovery(sender: Sender<EndpointInfo>, ctk: CancellationToken)
     };
     let _ = adapter.set_powered(true).await;
     info!("{INNER_NAME}: BLE recipient discovery starting");
+    // Keep the btleplug "someone is sharing" listener off the air while we
+    // look for recipients. With both running discovery, this (bluer) scanner
+    // got no device events at all (verified: 0 vs 64-107 per 15 s alone).
+    let _quiet = crate::hdl::BleScanSuppressor::new();
 
+    let mut gatt_cache: HashMap<[u8; 4], Option<ReceiverAdvert>> = HashMap::new();
     loop {
         if ctk.is_cancelled() {
             break;
         }
-        match scan_all(&adapter, DISCOVERY_WINDOW).await {
+        if send_in_progress() {
+            tokio::select! {
+                _ = ctk.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+            }
+        }
+        match scan_all(&adapter, DISCOVERY_WINDOW, &mut gatt_cache).await {
             Ok(found) => {
                 for t in found {
                     let _ = sender.send(EndpointInfo {
@@ -353,7 +489,7 @@ pub async fn ble_discovery(sender: Sender<EndpointInfo>, ctk: CancellationToken)
                         rtype: Some(t.rdi.device_type),
                         present: Some(true),
                         ble_addr: Some(t.addr.to_string()),
-                        ble_psm: Some(t.psm),
+                        ble_psm: t.psm,
                         ..Default::default()
                     });
                 }
@@ -380,6 +516,9 @@ pub async fn dial(
     adapter: &Adapter,
     target: &BleTarget,
 ) -> Result<MigratableStream, anyhow::Error> {
+    let Some(psm) = target.psm else {
+        return crate::hdl::dial_gatt(adapter, target.addr).await;
+    };
     let local = adapter.address().await?;
 
     // Drop any ACL link BlueZ still holds to the phone from discovery: while one
@@ -411,7 +550,7 @@ pub async fn dial(
         let t0 = Instant::now();
         let mut s = match tokio::time::timeout(
             CONNECT_TIMEOUT,
-            socket.connect(SocketAddr::new(target.addr, target.addr_type, target.psm)),
+            socket.connect(SocketAddr::new(target.addr, target.addr_type, psm)),
         )
         .await
         {
@@ -462,7 +601,7 @@ pub async fn dial(
             info!(
                 "{INNER_NAME}: connected to {} (psm {}) in {:?} (attempt {attempt})",
                 target.addr,
-                target.psm,
+                psm,
                 t0.elapsed()
             );
             stream = Some(s);
