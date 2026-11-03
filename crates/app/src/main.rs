@@ -1,5 +1,7 @@
 mod bridge;
 mod firewall;
+mod notifier;
+mod tray;
 mod settings;
 mod ui;
 

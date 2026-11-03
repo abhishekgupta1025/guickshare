@@ -17,6 +17,8 @@ use rqs_lib::{BluetoothState, DeviceType, EndpointInfo, OutboundPayload, SendInf
 
 use crate::bridge::{Command, EngineEvent, EngineHandle};
 use crate::firewall::{self, Firewall};
+use crate::notifier::{Notifier, NotifyAction};
+use crate::tray::{PendingRequest, Tray, TrayAction, TrayState};
 use crate::settings::{Appearance, Settings};
 
 actions!(quickshare, [Paste, Quit]);
@@ -111,8 +113,16 @@ pub struct QuickShareApp {
     show_settings: bool,
     name_input: Entity<InputState>,
     focus: FocusHandle,
+    notifier: Notifier,
+    /// Notifications are only shown while the window isn't in front.
+    window_active: bool,
     _events: Task<()>,
+    _notify_actions: Task<()>,
+    tray: Option<Tray>,
+    tray_state: TrayState,
+    _tray_actions: Task<()>,
     _appearance: Subscription,
+    _activation: Subscription,
 }
 
 impl QuickShareApp {
@@ -134,6 +144,8 @@ impl QuickShareApp {
             while let Ok(ev) = events.recv().await {
                 let alive = this.update(cx, |this, cx| {
                     this.on_engine_event(ev);
+                    // Not only on render: a minimized window may not repaint.
+                    this.sync_tray();
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -144,6 +156,55 @@ impl QuickShareApp {
 
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+
+        let (notifier, notify_rx) = Notifier::new();
+        let window_handle = window.window_handle();
+        let notify_actions = cx.spawn(async move |this, cx| {
+            while let Ok(action) = notify_rx.recv().await {
+                if let NotifyAction::Focus = action {
+                    let _ = cx.update_window(window_handle, |_, window, _| window.activate_window());
+                    continue;
+                }
+                let alive = this.update(cx, |this, cx| {
+                    match action {
+                        NotifyAction::Accept(id) => this.respond(&id, true),
+                        NotifyAction::Decline(id) => this.respond(&id, false),
+                        NotifyAction::Open(p) => cx.open_with_system(&p),
+                        NotifyAction::Focus => {}
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        let tray_state = TrayState { visible: settings.visible, pending: Vec::new() };
+        let (tray, tray_rx) = Tray::start(tray_state.clone());
+        let tray_actions = cx.spawn(async move |this, cx| {
+            while let Ok(action) = tray_rx.recv().await {
+                if let TrayAction::Open = action {
+                    let _ = cx.update_window(window_handle, |_, window, _| window.activate_window());
+                    continue;
+                }
+                let alive = this.update(cx, |this, cx| {
+                    match action {
+                        TrayAction::Accept(id) => this.respond(&id, true),
+                        TrayAction::Decline(id) => this.respond(&id, false),
+                        TrayAction::SetVisible(v) => this.set_visible(v),
+                        TrayAction::Quit => cx.quit(),
+                        TrayAction::Open => {}
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        let activation = cx.observe_window_activation(window, |this, window, _| {
+            this.window_active = window.is_window_active();
+        });
 
         apply_appearance(settings.appearance, window, cx);
         // Follow the desktop live when it switches light/dark.
@@ -172,7 +233,14 @@ impl QuickShareApp {
             show_settings: false,
             name_input,
             focus,
+            notifier,
+            window_active: window.is_window_active(),
             _events: events,
+            _notify_actions: notify_actions,
+            tray,
+            tray_state,
+            _tray_actions: tray_actions,
+            _activation: activation,
             _appearance: appearance_sub,
         }
     }
@@ -251,6 +319,7 @@ impl QuickShareApp {
         };
 
         let t = &mut self.transfers[idx];
+        let prev_state = t.state.clone();
         if let Some(state) = client.state {
             t.state = state;
         }
@@ -293,15 +362,49 @@ impl QuickShareApp {
 
         // Auto-accept from trusted devices.
         let t = &self.transfers[idx];
-        if t.kind == TransferKind::Inbound
+        let entered = |s: &TransferState| prev_state != *s && t.state == *s;
+        let auto_accept = t.kind == TransferKind::Inbound
             && t.state == TransferState::WaitingForUserConsent
             && self.settings.is_trusted(&t.peer_name())
-            && t.meta.as_ref().is_some_and(|m| m.total_bytes <= AUTO_ACCEPT_MAX_BYTES)
-        {
+            && t.meta.as_ref().is_some_and(|m| m.total_bytes <= AUTO_ACCEPT_MAX_BYTES);
+        if auto_accept {
             self.engine.send(Command::Action {
                 id: t.id.clone(),
                 action: TransferAction::ConsentAccept,
             });
+        }
+
+        // Notifications, when the window isn't in front.
+        if t.kind == TransferKind::Inbound {
+            let what = t.meta.as_ref().and_then(payload_summary).unwrap_or_default();
+            if entered(&TransferState::WaitingForUserConsent) && !auto_accept && !self.window_active {
+                let pin = t.meta.as_ref().and_then(|m| m.pin_code.clone());
+                let (id, from) = (t.id.clone(), t.peer_name());
+                self.notifier.consent(&id, &from, &what, pin.as_deref());
+                // Without notification buttons the request can only be
+                // answered in the window, so bring it forward.
+                if !self.notifier.has_buttons() {
+                    self.notifier.request_focus();
+                }
+            } else if prev_state == TransferState::WaitingForUserConsent
+                && t.state != TransferState::WaitingForUserConsent
+            {
+                let summary = match t.state {
+                    TransferState::Rejected => "Declined",
+                    TransferState::Disconnected | TransferState::Cancelled => "Request withdrawn",
+                    _ => "Accepted",
+                };
+                let id = t.id.clone();
+                self.notifier.resolve(&id, summary);
+            }
+            if entered(&TransferState::Finished) && !self.window_active {
+                let open = t.meta.as_ref().and_then(|m| match m.saved_paths.as_deref() {
+                    Some([one]) => Some(PathBuf::from(one)),
+                    _ => m.destination.as_ref().map(PathBuf::from),
+                });
+                let from = t.peer_name();
+                self.notifier.received(&from, &what, open);
+            }
         }
     }
 
@@ -468,6 +571,27 @@ impl QuickShareApp {
             }
         })
         .detach();
+    }
+
+    /// Pushes visibility and pending requests to the tray when they change.
+    fn sync_tray(&mut self) {
+        let Some(tray) = &self.tray else { return };
+        let pending = self
+            .transfers
+            .iter()
+            .filter(|t| t.kind == TransferKind::Inbound && t.state == TransferState::WaitingForUserConsent)
+            .map(|t| PendingRequest {
+                id: t.id.clone(),
+                from: t.peer_name(),
+                pin: t.meta.as_ref().and_then(|m| m.pin_code.clone()),
+                what: t.meta.as_ref().and_then(payload_summary).unwrap_or_default(),
+            })
+            .collect();
+        let state = TrayState { visible: self.settings.visible, pending };
+        if state != self.tray_state {
+            tray.set_state(state.clone());
+            self.tray_state = state;
+        }
     }
 
     fn firewall_rules_current(&self) -> bool {
@@ -640,6 +764,7 @@ fn payload_summary(meta: &TransferMetadata) -> Option<String> {
 
 impl Render for QuickShareApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_tray();
         let theme = cx.theme().clone();
 
         v_flex()
