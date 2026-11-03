@@ -145,7 +145,15 @@ async fn receive(name: &str, dir: Option<PathBuf>, decision: Option<TransferActi
     println!("READY visible as {name:?}");
     let deadline = Instant::now() + Duration::from_secs(secs);
     let sender = rqs.message_sender.clone();
-    let code = follow(&mut msgs, decision.map(|d| (d, sender)), deadline, Instant::now()).await;
+    // On Ctrl-C / SIGINT, fall through to rqs.stop() so sessions drop and a
+    // hosted hotspot is torn down (a hard kill would strand it).
+    let code = tokio::select! {
+        c = follow(&mut msgs, decision.map(|d| (d, sender)), deadline, Instant::now()) => c,
+        _ = tokio::signal::ctrl_c() => {
+            println!("RESULT interrupted");
+            130
+        }
+    };
     // Stay up briefly, like the app would, so session teardown (e.g. the
     // incomplete-file cleanup) runs and logs before the engine stops.
     tokio::time::sleep(Duration::from_secs(3)).await;

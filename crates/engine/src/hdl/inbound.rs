@@ -241,6 +241,12 @@ pub struct InboundRequest<S = TcpStream> {
     /// WIFI_LAN offers made after the user accepted; caps the post-consent
     /// delay before falling back to the hotspot.
     post_accept_lan_tries: u8,
+    /// The user accepted. Tracked explicitly: the transfer state stays
+    /// WaitingForUserConsent until the first data arrives, which over a
+    /// failing upgrade may be never, so the state can't be used for this.
+    consent_given: bool,
+    /// WIFI_LAN offers the peer has rejected in this session.
+    lan_failures: u8,
     /// When to re-offer the Wi-Fi upgrade, if scheduled.
     bwu_retry_at: Option<tokio::time::Instant>,
     /// The sender's advertised LAN address (from its ConnectionRequest's
@@ -275,6 +281,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             bwu_pending: false,
             bwu_attempts: 0,
             post_accept_lan_tries: 0,
+            consent_given: false,
+            lan_failures: 0,
             bwu_retry_at: None,
             remote_ip: None,
             bwu_try_hotspot: false,
@@ -320,9 +328,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
     fn bwu_failure_fallback(&mut self) {
         // Guard the one-time initial path pick in do_bwu.
         self.bwu_attempts = self.bwu_attempts.saturating_add(1);
-        let accepted = self.state.state == TransferState::ReceivingFiles;
+        if !self.bwu_try_hotspot {
+            self.lan_failures = self.lan_failures.saturating_add(1);
+        }
+        let accepted = self.consent_given || self.state.state == TransferState::ReceivingFiles;
         let lan_plausible = crate::utils::local_ipv4().is_some();
-        if lan_plausible && !accepted {
+        // Once accepted, a LAN offer that already failed is strong evidence
+        // the networks aren't really shared (e.g. a guest Wi-Fi with client
+        // isolation puts both devices in one subnet that can't talk to each
+        // other). Each further LAN attempt costs ~10-14 s of phone timeout,
+        // so go straight to the hotspot.
+        if accepted && self.lan_failures > 0 && self.post_accept_lan_tries == 0 {
+            self.post_accept_lan_tries = 1;
+            self.bwu_try_hotspot = true;
+            self.bwu_retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
+            info!("BWU: Wi-Fi LAN already failed after consent; going to the hotspot");
+        } else if lan_plausible && !accepted {
             self.bwu_try_hotspot = false;
             self.bwu_retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(4));
             info!("BWU: will re-offer WIFI_LAN in 4s (hotspot is gated on consent anyway)");
@@ -1675,6 +1696,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
     }
 
     async fn accept_transfer(&mut self) -> Result<(), anyhow::Error> {
+        self.consent_given = true;
         let ids: Vec<i64> = self.state.transferred_files.keys().cloned().collect();
 
         for id in ids {
@@ -2144,7 +2166,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
             // harmless WIFI_LAN offer still goes out early (matching Android),
             // but the disruptive path waits for consent; poll again shortly
             // without burning a retry-ladder slot.
-            if self.state.state != TransferState::ReceivingFiles {
+            if !self.consent_given && self.state.state != TransferState::ReceivingFiles {
                 debug!("BWU: hotspot path deferred until the transfer is accepted");
                 self.bwu_retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(2));
                 return Ok(());
@@ -2169,6 +2191,10 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                 accepted = listener.accept() => match accepted {
                     Ok((s, peer)) => {
                         info!("BWU: phone connected over TCP from {peer}");
+                        // Without TCP_NODELAY, Nagle + delayed ACK stalled every
+                        // 64 KB chunk ~100 ms after an upgrade (0.58 MB/s on an
+                        // 802.11ax link that sustains far more).
+                        let _ = s.set_nodelay(true);
                         break s;
                     }
                     Err(e) => {
@@ -2306,6 +2332,10 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                 accepted = listener.accept() => match accepted {
                     Ok((s, peer)) => {
                         info!("BWU: sender joined our hotspot and connected from {peer}");
+                        // Without TCP_NODELAY, Nagle + delayed ACK stalled every
+                        // 64 KB chunk ~100 ms after an upgrade (0.58 MB/s on an
+                        // 802.11ax link that sustains far more).
+                        let _ = s.set_nodelay(true);
                         break s;
                     }
                     Err(e) => {

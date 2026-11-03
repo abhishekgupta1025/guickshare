@@ -153,7 +153,17 @@ async fn run(
     };
     let mut discovering = false;
 
-    while let Some(cmd) = cmd_rx.recv().await {
+    // SIGINT/SIGTERM (Ctrl-C, logout, `kill`) must still run teardown: a
+    // session hosting a hotspot otherwise leaves the PC on it until the next
+    // launch cleans up.
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("SIGTERM handler");
+    loop {
+        let cmd = tokio::select! {
+            c = cmd_rx.recv() => match c { Some(c) => c, None => break },
+            _ = tokio::signal::ctrl_c() => { tracing::info!("SIGINT: shutting down"); break }
+            _ = sigterm.recv() => { tracing::info!("SIGTERM: shutting down"); break }
+        };
         match cmd {
             Command::StartDiscovery => {
                 if !discovering {
@@ -207,6 +217,8 @@ async fn run(
     }
 
     rqs.stop().await;
+    // The signal arrived on the engine thread; the UI is still running.
+    std::process::exit(0);
 }
 
 async fn start_services(

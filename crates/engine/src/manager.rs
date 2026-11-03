@@ -83,6 +83,9 @@ impl TcpServer {
                     match r {
                         Ok((socket, remote_addr)) => {
                             trace!("{INNER_NAME}: new client: {remote_addr}");
+                            // Small, latency-bound frames: Nagle + delayed ACK
+                            // stalls each round trip by tens of milliseconds.
+                            let _ = socket.set_nodelay(true);
                             let esender = self.sender.clone();
                             let csender = self.sender.clone();
 
@@ -167,6 +170,7 @@ impl TcpServer {
                 si.addr
             )
         })??;
+        let _ = socket.set_nodelay(true);
 
         // Wrap in the migratable stream so a bandwidth upgrade can swap the
         // transport even on a direct TCP send (Windows receivers demand the

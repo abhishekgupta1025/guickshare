@@ -1306,7 +1306,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         )
         .await
         {
-            Ok(Ok(s)) => s,
+            Ok(Ok(s)) => {
+                let _ = s.set_nodelay(true);
+                s
+            }
             _ => {
                 warn!("BWU(send): couldn't reach the phone's Wi-Fi socket; staying on BLE");
                 return Ok(false);
@@ -1350,7 +1353,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             )
             .await
             {
-                Ok(Ok(s)) => break s,
+                Ok(Ok(s)) => {
+                    let _ = s.set_nodelay(true);
+                    break s;
+                }
                 _ if tokio::time::Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(700)).await;
                 }
@@ -1514,6 +1520,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 accepted = listener.accept() => match accepted {
                     Ok((s, peer)) => {
                         info!("BWU(send): phone joined our network and connected from {peer}");
+                        // Without TCP_NODELAY, Nagle + delayed ACK stalled every
+                        // 64 KB chunk ~100 ms after an upgrade (0.58 MB/s on an
+                        // 802.11ax link that sustains far more).
+                        let _ = s.set_nodelay(true);
                         break s;
                     }
                     Err(e) => {
