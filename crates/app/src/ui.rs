@@ -8,7 +8,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme, Selectable, Sizable, Theme, ThemeMode, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Selectable, Sizable, Theme, ThemeMode, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use rqs_lib::channel::{MessageClient, TransferAction, TransferKind};
@@ -111,18 +111,22 @@ pub struct QuickShareApp {
     firewall_msg: Option<String>,
 
     show_settings: bool,
-    name_input: Entity<InputState>,
-    focus: FocusHandle,
+    /// Created lazily per window: an input is bound to the window it was
+    /// made in, and the window can be closed and reopened.
+    name_input: Option<(Entity<InputState>, WindowId)>,
+    pub(crate) focus: FocusHandle,
     notifier: Notifier,
+    /// The open main window, if any (it can be closed while we keep running).
+    pub(crate) window: Option<AnyWindowHandle>,
     /// Notifications are only shown while the window isn't in front.
-    window_active: bool,
+    pub(crate) window_active: bool,
+    /// Told the user once this session that closing keeps us running.
+    told_background: bool,
     _events: Task<()>,
     _notify_actions: Task<()>,
     tray: Option<Tray>,
     tray_state: TrayState,
     _tray_actions: Task<()>,
-    _appearance: Subscription,
-    _activation: Subscription,
 }
 
 impl QuickShareApp {
@@ -130,21 +134,13 @@ impl QuickShareApp {
         engine: EngineHandle,
         events: async_channel::Receiver<EngineEvent>,
         settings: Settings,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let current_name = settings.device_name.clone().unwrap_or_default();
-        let name_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Leave empty to use the hostname")
-                .default_value(current_name)
-        });
-
         let events = cx.spawn(async move |this, cx| {
             while let Ok(ev) = events.recv().await {
                 let alive = this.update(cx, |this, cx| {
                     this.on_engine_event(ev);
-                    // Not only on render: a minimized window may not repaint.
+                    // Not only on render: the window may be closed or minimized.
                     this.sync_tray();
                     cx.notify();
                 });
@@ -154,15 +150,11 @@ impl QuickShareApp {
             }
         });
 
-        let focus = cx.focus_handle();
-        window.focus(&focus, cx);
-
         let (notifier, notify_rx) = Notifier::new();
-        let window_handle = window.window_handle();
         let notify_actions = cx.spawn(async move |this, cx| {
             while let Ok(action) = notify_rx.recv().await {
                 if let NotifyAction::Focus = action {
-                    let _ = cx.update_window(window_handle, |_, window, _| window.activate_window());
+                    show_window(&this, cx);
                     continue;
                 }
                 let alive = this.update(cx, |this, cx| {
@@ -184,7 +176,7 @@ impl QuickShareApp {
         let tray_actions = cx.spawn(async move |this, cx| {
             while let Ok(action) = tray_rx.recv().await {
                 if let TrayAction::Open = action {
-                    let _ = cx.update_window(window_handle, |_, window, _| window.activate_window());
+                    show_window(&this, cx);
                     continue;
                 }
                 let alive = this.update(cx, |this, cx| {
@@ -202,19 +194,8 @@ impl QuickShareApp {
                 }
             }
         });
-        let activation = cx.observe_window_activation(window, |this, window, _| {
-            this.window_active = window.is_window_active();
-        });
 
-        apply_appearance(settings.appearance, window, cx);
-        // Follow the desktop live when it switches light/dark.
-        let appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
-            if this.settings.appearance == Appearance::System {
-                Theme::sync_system_appearance(Some(window), cx);
-            }
-        });
-
-        Self {
+        let this = Self {
             engine,
             settings,
             status: EngineStatus::Starting,
@@ -231,18 +212,69 @@ impl QuickShareApp {
             firewall_busy: false,
             firewall_msg: None,
             show_settings: false,
-            name_input,
-            focus,
+            name_input: None,
+            focus: cx.focus_handle(),
             notifier,
-            window_active: window.is_window_active(),
+            window: None,
+            window_active: false,
+            told_background: false,
             _events: events,
             _notify_actions: notify_actions,
             tray,
             tray_state,
             _tray_actions: tray_actions,
-            _activation: activation,
-            _appearance: appearance_sub,
+        };
+        this.apply_quit_mode(cx);
+        this
+    }
+
+    pub(crate) fn appearance(&self) -> Appearance {
+        self.settings.appearance
+    }
+
+    /// Closing the window keeps us running only if there's a tray to come
+    /// back through; otherwise the app would be unreachable.
+    pub(crate) fn runs_in_background(&self) -> bool {
+        self.tray.is_some() && self.settings.background_on_close
+    }
+
+    fn apply_quit_mode(&self, cx: &mut App) {
+        cx.set_quit_mode(if self.runs_in_background() {
+            QuitMode::Explicit
+        } else {
+            QuitMode::LastWindowClosed
+        });
+    }
+
+    /// Called by the window shell when the window goes away.
+    pub(crate) fn on_window_closed(&mut self) {
+        self.window = None;
+        self.window_active = false;
+        self.name_input = None;
+        if self.runs_in_background() && !self.told_background {
+            self.told_background = true;
+            self.notifier.info(
+                "GuickShare is still running",
+                "It keeps receiving in the background. Use the tray icon to open it again or quit.",
+            );
         }
+    }
+
+    fn ensure_name_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        let wid = window.window_handle().window_id();
+        if let Some((input, id)) = &self.name_input
+            && *id == wid
+        {
+            return input.clone();
+        }
+        let current = self.settings.device_name.clone().unwrap_or_default();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Leave empty to use the hostname")
+                .default_value(current)
+        });
+        self.name_input = Some((input.clone(), wid));
+        input
     }
 
     // ---------------------------------------------------------------- engine
@@ -538,7 +570,8 @@ impl QuickShareApp {
     }
 
     fn save_device_name(&mut self, cx: &mut Context<Self>) {
-        let name = self.name_input.read(cx).value().trim().to_string();
+        let Some((input, _)) = &self.name_input else { return };
+        let name = input.read(cx).value().trim().to_string();
         let new = (!name.is_empty()).then_some(name);
         if new == self.settings.device_name {
             return;
@@ -653,6 +686,84 @@ impl QuickShareApp {
 }
 
 // -------------------------------------------------------------------- helpers
+
+/// Brings the main window forward, reopening it if it was closed.
+fn show_window(this: &WeakEntity<QuickShareApp>, cx: &mut AsyncApp) {
+    let Some(app) = this.upgrade() else { return };
+    let handle = app.read_with(cx, |a, _| a.window);
+    let activated = handle
+        .map(|h| cx.update_window(h, |_, window, _| window.activate_window()).is_ok())
+        .unwrap_or(false);
+    if !activated {
+        cx.update(|cx| open_main_window(app, cx));
+    }
+}
+
+/// Keeps the app state alive for the whole process. Without it the only
+/// strong reference is the window's, so closing the window would drop the
+/// state and stop the engine while the process (and tray) lived on.
+pub struct AppState(pub Entity<QuickShareApp>);
+impl Global for AppState {}
+
+/// Opens the main window for `app` (at startup, or again after it was closed).
+pub fn open_main_window(app: Entity<QuickShareApp>, cx: &mut App) {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::centered(size(px(520.), px(680.)), cx)),
+        app_id: Some("guickshare".into()),
+        titlebar: Some(TitlebarOptions { title: Some("GuickShare".into()), ..Default::default() }),
+        ..Default::default()
+    };
+    let shell_app = app.clone();
+    match gpui_kit::open_window(options, cx, move |window, cx| {
+        cx.new(|cx| Shell::new(shell_app, window, cx))
+    }) {
+        Ok((handle, _)) => app.update(cx, |a, _| a.window = Some(handle)),
+        Err(e) => tracing::error!("Couldn't open the window: {e}"),
+    }
+}
+
+/// The per-window wrapper. App state lives in [`QuickShareApp`], which
+/// outlives any one window; this holds what's tied to the window itself.
+pub struct Shell {
+    app: Entity<QuickShareApp>,
+    _subs: Vec<Subscription>,
+}
+
+impl Shell {
+    fn new(app: Entity<QuickShareApp>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (appearance, focus) = app.read_with(cx, |a, _| (a.appearance(), a.focus.clone()));
+        apply_appearance(appearance, window, cx);
+        window.focus(&focus, cx);
+        let active = window.is_window_active();
+        app.update(cx, |a, _| a.window_active = active);
+
+        let subs = vec![
+            // Follow the desktop live when it switches light/dark.
+            cx.observe_window_appearance(window, |this, window, cx| {
+                if this.app.read(cx).appearance() == Appearance::System {
+                    Theme::sync_system_appearance(Some(window), cx);
+                }
+            }),
+            cx.observe_window_activation(window, |this, window, cx| {
+                let active = window.is_window_active();
+                this.app.update(cx, |a, _| a.window_active = active);
+            }),
+            cx.on_release(|this, cx| {
+                this.app.update(cx, |a, cx| {
+                    a.on_window_closed();
+                    cx.notify();
+                });
+            }),
+        ];
+        Self { app, _subs: subs }
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(self.app.clone())
+    }
+}
 
 fn apply_appearance(a: Appearance, window: &mut Window, cx: &mut App) {
     match a {
@@ -782,7 +893,8 @@ impl Render for QuickShareApp {
                     .flex_1()
                     .overflow_y_scroll()
                     .child(if self.show_settings {
-                        self.render_settings(window, cx).into_any_element()
+                        let input = self.ensure_name_input(window, cx);
+                        self.render_settings(input, cx).into_any_element()
                     } else {
                         self.render_main(cx).into_any_element()
                     }),
@@ -1346,7 +1458,7 @@ impl QuickShareApp {
         card.child(actions)
     }
 
-    fn render_settings(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_settings(&self, name_input: Entity<InputState>, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let download_dir = self.settings.effective_download_dir();
 
@@ -1418,10 +1530,34 @@ impl QuickShareApp {
                 v_flex()
                     .gap_2()
                     .child(section(
+                        "Background",
+                        if self.tray.is_some() {
+                            "Keep receiving after the window is closed. Open or quit GuickShare from its tray icon."
+                        } else {
+                            "No system tray is available, so closing the window quits GuickShare."
+                        },
+                    ))
+                    .child(
+                        Switch::new("background-on-close")
+                            .label("Keep running in the tray when closed")
+                            .checked(self.runs_in_background())
+                            .disabled(self.tray.is_none())
+                            .on_change(cx.listener(|this, v: &bool, _, cx| {
+                                this.settings.background_on_close = *v;
+                                this.settings.save();
+                                this.apply_quit_mode(cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(section(
                         "Device name",
                         "How this PC appears on phones. Applied when you press Done (restarts sharing).",
                     ))
-                    .child(Input::new(&self.name_input)),
+                    .child(Input::new(&name_input)),
             )
             .child(
                 v_flex()

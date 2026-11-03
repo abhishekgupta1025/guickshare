@@ -62,18 +62,10 @@ fn main() {
         gpui_kit::init(cx);
         ui::bind_keys(cx);
 
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(520.), px(680.)), cx)),
-            app_id: Some("guickshare".into()),
-            titlebar: Some(TitlebarOptions {
-                title: Some("GuickShare".into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| ui::QuickShareApp::new(engine, events, settings, window, cx))
-        })
-        .expect("failed to open window");
+        // App state outlives the window: with a tray, closing the window
+        // keeps receiving in the background.
+        let app = cx.new(|cx| ui::QuickShareApp::new(engine, events, settings, cx));
+        cx.set_global(ui::AppState(app.clone()));
+        ui::open_main_window(app, cx);
     });
 }

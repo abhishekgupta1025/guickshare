@@ -116,6 +116,17 @@ impl Notifier {
             .show();
     }
 
+    /// A plain informational notification.
+    pub fn info(&self, summary: &str, body: &str) {
+        let _ = Notification::new()
+            .appname(APP_NAME)
+            .icon(ICON)
+            .summary(summary)
+            .body(body)
+            .timeout(Timeout::Milliseconds(8000))
+            .show();
+    }
+
     /// A finished incoming transfer.
     pub fn received(&self, from: &str, what: &str, open: Option<PathBuf>) {
         let mut n = Notification::new();

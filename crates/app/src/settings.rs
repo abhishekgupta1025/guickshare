@@ -32,6 +32,8 @@ pub struct Settings {
     pub firewall_rule_added: bool,
     /// Which rule set was added (see `firewall::RULES_VERSION`).
     pub firewall_rules_version: u32,
+    /// Closing the window keeps GuickShare running in the tray.
+    pub background_on_close: bool,
 }
 
 impl Default for Settings {
@@ -44,6 +46,7 @@ impl Default for Settings {
             trusted_devices: Vec::new(),
             firewall_rule_added: false,
             firewall_rules_version: 0,
+            background_on_close: true,
         }
     }
 }
