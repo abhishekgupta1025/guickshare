@@ -67,13 +67,14 @@ on CachyOS / COSMIC, with checksummed 20 MB and 300 MB files:
 | Phone finds PC over Bluetooth only | Works (~1 s) |
 | BLE handshake, PIN, consent; BLE -> Wi-Fi LAN upgrade | Works |
 | Cancel from the phone mid-transfer | Reported as Cancelled; partial file removed |
-| Phone -> PC with no shared network (hotspot upgrade) | Not yet: phone joins, upgrade still fails |
-| PC -> phone over Bluetooth only | Not yet: phone's BLE advert has no L2CAP PSM |
+| Phone -> PC with no shared network (BLE, then our hotspot) | Works (300 MB, ~3.5-4.7 MB/s on the hotspot leg) |
+| PC -> phone with no shared network (BLE GATT, then our hotspot) | Works (2 MB) |
 | Accepting from the tray menu (COSMIC) | Works |
 
-Throughput (release build, phone -> PC over a laptop hotspot that shares
-one radio with the uplink): 6.9 MB/s, against ~11 MB/s raw TCP on the same
-link.
+Throughput (release build): 6.9 MB/s phone -> PC over a shared LAN (a
+laptop hotspot sharing one radio with its uplink; ~11 MB/s raw TCP), and
+~3.5-4.7 MB/s over the hotspot GuickShare hosts when there's no shared
+network.
 
 ## Engine fixes from interop testing
 
