@@ -63,7 +63,11 @@ Ultra, Android 16, Quick Share 13.8.53, on CachyOS / COSMIC, rtw89 Wi-Fi+BT).
 7. Private security reports (path traversal) to RQuickShare, Packet,
    open-quickshare, before making this repo public.
 8. Packaging: AUR PKGBUILD, app icon, autostart; GitHub Actions CI.
-9. Housekeeping on the test phone: delete Download/gs-test-20M.bin,
+9. **Frontend redesign: take design inspiration from the Sonora music
+   player** (the user's chosen reference for the look and feel of the UI).
+   Study its layout, visual style and interactions before reworking the GPUI
+   views. Take inspiration only; don't copy its assets or branding.
+10. Housekeeping on the test phone: delete Download/gs-test-20M.bin,
    big-300M.bin, small-512K.bin and Download/Quick Share/*.bin.
 
 ## Testing toolkit
