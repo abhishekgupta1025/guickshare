@@ -105,7 +105,7 @@ impl RQS {
             }
         }
 
-        let (message_sender, _) = broadcast::channel(50);
+        let (message_sender, _) = broadcast::channel(1024);
         let (ble_sender, _) = broadcast::channel(5);
 
         // Define default visibility as per the args inside the new()

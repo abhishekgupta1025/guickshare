@@ -104,6 +104,34 @@ pub struct InnerState {
     // pub text_is_url: bool,
     // pub wifi_ssid: Option<String>,
     pub payload_buffers: HashMap<i64, Vec<u8>>,
+    /// Last state/time a progress update went out, for throttling.
+    pub last_inform: Option<(TransferState, std::time::Instant)>,
+}
+
+/// Progress updates go out at most this often per transfer; state changes
+/// and completion always go out. The UI can't show more, and every message
+/// lands on a shared broadcast bus that each session must drain.
+pub(crate) const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+impl InnerState {
+    /// Whether an update should be published now; records it if so.
+    pub(crate) fn should_inform(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        let complete = self
+            .transfer_metadata
+            .as_ref()
+            .is_some_and(|m| m.total_bytes > 0 && m.ack_bytes >= m.total_bytes);
+        let due = match &self.last_inform {
+            None => true,
+            Some((state, at)) => {
+                *state != self.state || complete || now.duration_since(*at) >= PROGRESS_INTERVAL
+            }
+        };
+        if due {
+            self.last_inform = Some((self.state.clone(), now));
+        }
+        due
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -127,5 +155,102 @@ impl TextPayloadInfo {
             | TextPayloadInfo::Text(value)
             | TextPayloadInfo::Wifi((value, _, _)) => value.to_owned(),
         }
+    }
+}
+
+#[cfg(test)]
+mod throttle_tests {
+    use super::*;
+    use crate::hdl::info::{TransferMetadata, TransferPayloadKind};
+
+    fn state_with(ack: u64, total: u64) -> InnerState {
+        InnerState {
+            state: TransferState::ReceivingFiles,
+            transfer_metadata: Some(TransferMetadata {
+                id: String::new(),
+                source: None,
+                pin_code: None,
+                payload_kind: TransferPayloadKind::Files,
+                payload_preview: None,
+                payload: None,
+                destination: None,
+                saved_paths: None,
+                total_bytes: total,
+                ack_bytes: ack,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn first_update_goes_out_then_progress_is_throttled() {
+        let mut s = state_with(10, 100);
+        assert!(s.should_inform());
+        s.transfer_metadata.as_mut().unwrap().ack_bytes = 20;
+        assert!(!s.should_inform(), "progress within the interval is dropped");
+    }
+
+    #[test]
+    fn state_changes_and_completion_always_go_out() {
+        let mut s = state_with(10, 100);
+        assert!(s.should_inform());
+        s.state = TransferState::Cancelled;
+        assert!(s.should_inform(), "state change");
+
+        let mut s = state_with(10, 100);
+        assert!(s.should_inform());
+        s.transfer_metadata.as_mut().unwrap().ack_bytes = 100;
+        assert!(s.should_inform(), "completion");
+    }
+}
+
+/// BANDWIDTH_UPGRADE_RETRY (frame type 12) support.
+///
+/// Not handled by the open-source google/nearby C++ stack; Android GMS sends
+/// it (observed from a Galaxy S22 Ultra, Android 16) after a failed upgrade
+/// and, in one case, right after a *successful* BLE -> Wi-Fi LAN switch,
+/// listing the mediums it currently supports. With `is_request` set, the
+/// sender expects our list back. Upstream treated it as an unhandled frame.
+pub(crate) mod bwu_retry {
+    use crate::location_nearby_connections::{
+        BandwidthUpgradeRetryFrame, OfflineFrame, V1Frame, bandwidth_upgrade_retry_frame::Medium,
+        offline_frame, v1_frame,
+    };
+
+    /// Mediums we can upgrade to: Wi-Fi LAN everywhere; on Linux with BLE
+    /// support we can also host a hotspot or join the peer's Wi-Fi Direct group.
+    pub fn our_mediums() -> Vec<Medium> {
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        {
+            vec![Medium::WifiLan, Medium::WifiHotspot, Medium::WifiDirect]
+        }
+        #[cfg(not(all(feature = "experimental", target_os = "linux")))]
+        {
+            vec![Medium::WifiLan]
+        }
+    }
+
+    pub fn reply() -> OfflineFrame {
+        OfflineFrame {
+            version: Some(offline_frame::Version::V1.into()),
+            v1: Some(V1Frame {
+                r#type: Some(v1_frame::FrameType::BandwidthUpgradeRetry.into()),
+                bandwidth_upgrade_retry: Some(BandwidthUpgradeRetryFrame {
+                    supported_medium: our_mediums().into_iter().map(Into::into).collect(),
+                    is_request: Some(false),
+                }),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// The peer's advertised mediums, and whether it asked for ours.
+    pub fn parse(frame: &BandwidthUpgradeRetryFrame) -> (Vec<Medium>, bool) {
+        let mediums = frame
+            .supported_medium
+            .iter()
+            .filter_map(|m| Medium::try_from(*m).ok())
+            .collect();
+        (mediums, frame.is_request.unwrap_or(false))
     }
 }

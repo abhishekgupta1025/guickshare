@@ -146,6 +146,9 @@ async fn receive(name: &str, dir: Option<PathBuf>, decision: Option<TransferActi
     let deadline = Instant::now() + Duration::from_secs(secs);
     let sender = rqs.message_sender.clone();
     let code = follow(&mut msgs, decision.map(|d| (d, sender)), deadline, Instant::now()).await;
+    // Stay up briefly, like the app would, so session teardown (e.g. the
+    // incomplete-file cleanup) runs and logs before the engine stops.
+    tokio::time::sleep(Duration::from_secs(3)).await;
     rqs.stop().await;
     code
 }
@@ -158,6 +161,9 @@ async fn follow(
     started: Instant,
 ) -> i32 {
     let mut last: Option<TransferState> = None;
+    // Throughput is measured from the first byte-moving state, so consent
+    // and handshake time don't count.
+    let mut xfer_start: Option<Instant> = None;
     loop {
         let msg = match tokio::time::timeout_at(deadline.into(), msgs.recv()).await {
             Ok(Ok(m)) => m,
@@ -169,6 +175,11 @@ async fn follow(
         };
         let Message::Client(c) = &msg.msg else { continue };
         let Some(state) = c.state.clone() else { continue };
+        if xfer_start.is_none()
+            && matches!(state, TransferState::SendingFiles | TransferState::ReceivingFiles)
+        {
+            xfer_start = Some(Instant::now());
+        }
         if last.as_ref() != Some(&state) {
             let meta = c.metadata.as_ref();
             println!(
@@ -192,8 +203,13 @@ async fn follow(
         match state {
             TransferState::Finished => {
                 let total = c.metadata.as_ref().map(|m| m.total_bytes).unwrap_or(0) as f64;
-                let secs = started.elapsed().as_secs_f64();
-                println!("RESULT finished in {secs:.1}s ({:.1} MB/s)", total / secs / 1e6);
+                let total_secs = started.elapsed().as_secs_f64();
+                let xfer_secs = xfer_start.map(|t| t.elapsed().as_secs_f64()).unwrap_or(total_secs);
+                println!(
+                    "RESULT finished: {:.1} MB in {xfer_secs:.1}s = {:.1} MB/s (total incl. handshake {total_secs:.1}s)",
+                    total / 1e6,
+                    total / xfer_secs / 1e6
+                );
                 return 0;
             }
             TransferState::Rejected => { println!("RESULT rejected"); return 5; }

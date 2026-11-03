@@ -248,8 +248,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                             }
                         }
                     }
-                    Err(e) => {
-                        error!("inbound: channel error: {}", e);
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        // Messages were dropped. Control actions are rare and
+                        // progress is throttled, so this should not happen;
+                        // make it loud if it does.
+                        warn!("transfer {}: control channel lagged, {n} messages dropped", self.state.id);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        return Err(anyhow!("control channel closed"));
                     }
                 }
             },
@@ -641,6 +647,38 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                     .as_ref()
                     .ok_or_else(|| anyhow!("Missing required fields"))?;
 
+                // A CONTROL packet carries no chunk. PAYLOAD_CANCELED/ERROR is
+                // how the peer aborts a transfer (e.g. the user tapped cancel on
+                // the phone); upstream treated it as a malformed frame and
+                // reported "connection lost".
+                if payload_transfer.packet_type()
+                    == location_nearby_connections::payload_transfer_frame::PacketType::Control
+                {
+                    use location_nearby_connections::payload_transfer_frame::control_message::EventType;
+                    let event = payload_transfer
+                        .control_message
+                        .as_ref()
+                        .map(|c| c.event())
+                        .unwrap_or(EventType::UnknownEventType);
+                    match event {
+                        EventType::PayloadCanceled | EventType::PayloadError => {
+                            info!("Peer aborted the transfer ({event:?})");
+                            self.update_state(
+                                |e| {
+                                    e.state = TransferState::Cancelled;
+                                },
+                                true,
+                            )
+                            .await;
+                            return Err(anyhow!(crate::errors::AppError::NotAnError));
+                        }
+                        _ => {
+                            debug!("Ignoring payload control message {event:?}");
+                            return Ok(());
+                        }
+                    }
+                }
+
                 let header = payload_transfer
                     .payload_header
                     .as_ref()
@@ -726,6 +764,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 // machine is still mid-handshake; stash it for the upgrade wait.
                 debug!("Stashing a BWU frame that arrived mid-handshake");
                 self.pending_bwu = Some(offline.clone());
+            }
+            location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeRetry => {
+                if let Some(retry) = v1_frame.bandwidth_upgrade_retry.as_ref() {
+                    let (mediums, is_request) = crate::hdl::bwu_retry::parse(retry);
+                    info!("BWU: peer supports {mediums:?} (reply requested: {is_request})");
+                    if is_request {
+                        self.encrypt_and_send(&crate::hdl::bwu_retry::reply()).await?;
+                    }
+                }
             }
             _ => {
                 error!("Unhandled offline frame encrypted: {:?}", offline);
@@ -2236,7 +2283,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
     {
         f(&mut self.state);
 
-        if !inform {
+        if !inform || !self.state.should_inform() {
             return;
         }
 

@@ -519,8 +519,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                         }
 
                     }
-                    Err(e) => {
-                        error!("inbound: channel error: {}", e);
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        // Messages were dropped. Control actions are rare and
+                        // progress is throttled, so this should not happen;
+                        // make it loud if it does.
+                        warn!("transfer {}: control channel lagged, {n} messages dropped", self.state.id);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        return Err(anyhow!("control channel closed"));
                     }
                 }
             },
@@ -936,6 +942,38 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                     .as_ref()
                     .ok_or_else(|| anyhow!("Missing required fields"))?;
 
+                // A CONTROL packet carries no chunk. PAYLOAD_CANCELED/ERROR is
+                // how the peer aborts a transfer (e.g. the user tapped cancel on
+                // the phone); upstream treated it as a malformed frame and
+                // reported "connection lost".
+                if payload_transfer.packet_type()
+                    == location_nearby_connections::payload_transfer_frame::PacketType::Control
+                {
+                    use location_nearby_connections::payload_transfer_frame::control_message::EventType;
+                    let event = payload_transfer
+                        .control_message
+                        .as_ref()
+                        .map(|c| c.event())
+                        .unwrap_or(EventType::UnknownEventType);
+                    match event {
+                        EventType::PayloadCanceled | EventType::PayloadError => {
+                            info!("Peer aborted the transfer ({event:?})");
+                            self.update_state(
+                                |e| {
+                                    e.state = TransferState::Cancelled;
+                                },
+                                true,
+                            )
+                            .await;
+                            return Err(anyhow!(crate::errors::AppError::NotAnError));
+                        }
+                        _ => {
+                            debug!("Ignoring payload control message {event:?}");
+                            return Ok(());
+                        }
+                    }
+                }
+
                 let header = payload_transfer
                     .payload_header
                     .as_ref()
@@ -1266,6 +1304,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                         ar.pending_payload_id
                     );
                     self.encrypt_and_send(&ack).await?;
+                }
+            }
+            location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeRetry => {
+                let Some(retry) = v1_frame.bandwidth_upgrade_retry.as_ref() else {
+                    return Ok(());
+                };
+                let (mediums, is_request) = crate::hdl::bwu_retry::parse(retry);
+                info!("BWU: peer supports {mediums:?} (reply requested: {is_request})");
+                if is_request {
+                    self.encrypt_and_send(&crate::hdl::bwu_retry::reply()).await?;
+                }
+                // If the peer can't do Wi-Fi LAN right now, don't keep offering
+                // it: go straight to the hotspot on the next attempt.
+                use location_nearby_connections::bandwidth_upgrade_retry_frame::Medium;
+                if !mediums.contains(&Medium::WifiLan) && mediums.contains(&Medium::WifiHotspot) {
+                    self.bwu_try_hotspot = true;
                 }
             }
             _ => {
@@ -1960,7 +2014,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
     {
         f(&mut self.state);
 
-        if !inform {
+        if !inform || !self.state.should_inform() {
             return;
         }
 
@@ -2330,5 +2384,31 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         // receiver's traffic before resuming the payload.
         let _ = self.send_keepalive(false).await;
         Ok(())
+    }
+}
+
+/// When a session ends for any reason (decline, cancel, disconnect, error,
+/// app shutdown) without finishing, remove the files it created but didn't
+/// complete. Upstream left truncated files in Downloads that look like real
+/// ones. Completed files are never touched; files are only ever ones this
+/// session created (with `create_new`), so nothing pre-existing is at risk.
+impl<S> Drop for InboundRequest<S> {
+    fn drop(&mut self) {
+        if self.state.state == TransferState::Finished {
+            return;
+        }
+        for f in self.state.transferred_files.values_mut() {
+            if f.file.is_none() || f.bytes_transferred >= f.total_size {
+                continue;
+            }
+            f.file = None; // close before unlinking
+            match std::fs::remove_file(&f.file_url) {
+                Ok(()) => info!(
+                    "Removed incomplete file {:?} ({} of {} bytes)",
+                    f.file_url, f.bytes_transferred, f.total_size
+                ),
+                Err(e) => warn!("Couldn't remove incomplete file {:?}: {e}", f.file_url),
+            }
+        }
     }
 }
