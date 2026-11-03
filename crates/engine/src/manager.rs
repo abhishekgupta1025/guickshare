@@ -103,6 +103,7 @@ impl TcpServer {
                                     }
                                 }
                                 let mut ir = InboundRequest::new(socket, remote_addr.to_string(), csender);
+                                ir.state.medium = Some(crate::hdl::info::TransferMedium::WifiLan);
 
                                 loop {
                                     match ir.handle().await {
@@ -189,6 +190,7 @@ impl TcpServer {
                 name: si.name,
             },
         );
+        or.state.medium = Some(crate::hdl::info::TransferMedium::WifiLan);
 
         // Send connection request
         or.send_connection_request().await?;
@@ -295,6 +297,7 @@ impl TcpServer {
             si.ob,
             rdi,
         );
+        or.state.medium = Some(crate::hdl::info::TransferMedium::Bluetooth);
         if total_bytes <= SMALL_SEND_BYTES {
             // BLE_L2CAP (10) only: the phone (advertiser) has no Wi-Fi medium
             // in common with us, so it never offers an upgrade.

@@ -104,7 +104,8 @@ async fn send(name: &str, files: Vec<String>, to: &str, force_ble: bool, secs: u
     let target = loop {
         match tokio::time::timeout_at(deadline.into(), drx.recv()).await {
             Ok(Ok(ei)) => {
-                let n = ei.name.clone().unwrap_or_default();
+                // Nameless (hidden) phones match "android phone".
+                let n = ei.name.clone().unwrap_or_else(|| "Android phone".into());
                 println!("FOUND {n:?} ble={} ip={:?}", ei.ble_addr.is_some(), ei.ip);
                 let ble = ei.ble_addr.is_some();
                 if n.to_lowercase().contains(&to.to_lowercase()) && ei.present != Some(false) && (ble == force_ble || (!force_ble && ei.ip.is_some())) {

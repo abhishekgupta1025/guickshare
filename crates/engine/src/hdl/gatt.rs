@@ -421,6 +421,7 @@ async fn weave_session_inner(
             isender,
         );
         ir.set_bwu_tcp_port(tcp_port);
+        ir.state.medium = Some(crate::hdl::info::TransferMedium::Bluetooth);
         loop {
             if let Err(e) = ir.handle().await {
                 if !matches!(e.downcast_ref(), Some(AppError::NotAnError)) {
@@ -531,6 +532,29 @@ async fn weave_session_inner(
                 );
                 if linger_until.is_none() && weave_wr.write_all(inner).await.is_err() {
                     linger_until = Some(Instant::now() + crate::hdl::PRIOR_CHANNEL_LINGER);
+                }
+                // Acknowledge like Google's BleSocket (see l2cap.rs): without
+                // it the phone's sender waits out a timer per frame.
+                {
+                    let ack = crate::hdl::build_ack_frame(crate::hdl::frame_payload_len(inner));
+                    // build_ack_frame emits [u32 len][message]; weave carries
+                    // just the message.
+                    let message = &ack[4..];
+                    let mut off = 0;
+                    while off < message.len() {
+                        let end = (off + max_payload).min(message.len());
+                        let mut h = (send_counter & 0x07) << 4;
+                        if off == 0 { h |= WEAVE_FIRST_BIT; }
+                        if end == message.len() { h |= WEAVE_LAST_BIT; }
+                        let mut wp = Vec::with_capacity(1 + end - off);
+                        wp.push(h);
+                        wp.extend_from_slice(&message[off..end]);
+                        send_counter = send_counter.wrapping_add(1);
+                        if notifier.notify(wp).await.is_err() {
+                            return Some(peer);
+                        }
+                        off = end;
+                    }
                 }
             }
             r = weave_rd.read(&mut rbuf), if linger_until.is_none() => {

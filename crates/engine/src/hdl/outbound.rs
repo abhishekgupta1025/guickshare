@@ -202,6 +202,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                     payload_preview: Default::default(),
                     total_bytes: Default::default(),
                     ack_bytes: Default::default(),
+                    medium: None,
                 }),
                 ..Default::default()
             },
@@ -1339,7 +1340,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             }
         };
 
-        self.finish_upgrade_over(tcp).await
+        self.finish_upgrade_over(tcp, crate::hdl::info::TransferMedium::WifiLan).await
     }
 
     /// Join the phone-hosted Wi-Fi network, connect to its gateway and run the
@@ -1391,7 +1392,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         };
         info!("BWU(send): connected to the phone at {gw}:{port} over '{ssid}'");
         self.join_guard = Some(guard);
-        self.finish_upgrade_over(tcp).await
+        self.finish_upgrade_over(tcp, crate::hdl::info::TransferMedium::PeerNetwork).await
     }
 
     /// Common tail of a client-role upgrade: introduce ourselves on the new TCP
@@ -1399,6 +1400,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
     async fn finish_upgrade_over(
         &mut self,
         mut tcp: tokio::net::TcpStream,
+        medium: crate::hdl::info::TransferMedium,
     ) -> Result<bool, anyhow::Error> {
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
 
@@ -1454,7 +1456,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         }
 
         if self.socket.upgrade_to_tcp(tcp) {
-            info!("BWU(send): upgraded to Wi-Fi; payload continues over TCP");
+            info!("BWU(send): upgraded to Wi-Fi ({medium:?}); payload continues over TCP");
+            self.state.medium = Some(medium);
             Ok(true)
         } else {
             Ok(false)
@@ -1622,6 +1625,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         if self.socket.upgrade_to_tcp(tcp) {
             self.hotspot_guard = Some(guard);
             info!("BWU(send): upgraded to our hosted Wi-Fi; payload continues over TCP");
+            self.state.medium = Some(crate::hdl::info::TransferMedium::HostedHotspot);
             Ok(true)
         } else {
             Ok(false)
@@ -2315,6 +2319,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         F: FnOnce(&mut InnerState),
     {
         f(&mut self.state);
+        let medium = self.state.medium;
+        if let Some(m) = self.state.transfer_metadata.as_mut() {
+            m.medium = medium;
+        }
 
         if !inform || !self.state.should_inform() {
             return;

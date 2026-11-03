@@ -50,6 +50,19 @@ impl TransferPayload {
     }
 }
 
+/// The link a transfer currently runs over (it changes on an upgrade).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferMedium {
+    /// Both devices on the same network.
+    WifiLan,
+    /// BLE (L2CAP or the GATT weave socket): slow, used until an upgrade.
+    Bluetooth,
+    /// A hotspot this PC hosts for the transfer.
+    HostedHotspot,
+    /// The phone's own Wi-Fi Direct group / hotspot, which this PC joined.
+    PeerNetwork,
+}
+
 #[derive(Debug, Clone)]
 pub struct TransferMetadata {
     pub id: String,
@@ -72,4 +85,6 @@ pub struct TransferMetadata {
 
     pub total_bytes: u64,
     pub ack_bytes: u64,
+    /// The link currently in use; `None` until known.
+    pub medium: Option<TransferMedium>,
 }

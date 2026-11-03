@@ -64,6 +64,16 @@ pub(crate) fn build_intro_frame() -> Vec<u8> {
     frame
 }
 
+/// The frame length a `[u32 BE len][frame]` entry declares (what Google's
+/// BleSocket acknowledges). Falls back to the bytes after the prefix.
+pub(crate) fn frame_payload_len(entry: &[u8]) -> usize {
+    if entry.len() >= 4 {
+        u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]) as usize
+    } else {
+        entry.len()
+    }
+}
+
 pub(crate) fn build_ack_frame(acked: usize) -> Vec<u8> {
     let mut varint = Vec::new();
     let mut v = acked as u64;
@@ -373,8 +383,12 @@ async fn serve_weave_messages(
                 if linger_until.is_none() && local_wr.write_all(&msg[3..]).await.is_err() {
                     linger_until = Some(tokio::time::Instant::now() + crate::hdl::PRIOR_CHANNEL_LINGER);
                 }
-                // Acknowledge the received bytes or the phone's sender stalls.
-                stream.write_all(&build_ack_frame(msg.len() - 3)).await?;
+                // Acknowledge, or the phone's sender waits out a ~2 s timer
+                // per frame (measured: one 4 KB chunk every 2 s = ~1.4 KB/s).
+                // Google's BleSocket acks the *frame length* read from the
+                // 4-byte prefix (ReadPayloadLength -> SendPacketAcknowledgement),
+                // not the prefix + frame we used to report.
+                stream.write_all(&build_ack_frame(frame_payload_len(&msg[3..]))).await?;
             } else {
                 debug!(
                     "{INNER_NAME}: frame for foreign service {}",
@@ -585,6 +599,7 @@ async fn run_inbound(
     tcp_port: u16,
 ) {
     let mut ir = InboundRequest::new(socket, "ble-l2cap".to_string(), sender);
+    ir.state.medium = Some(crate::hdl::info::TransferMedium::Bluetooth);
     ir.set_bwu_tcp_port(tcp_port);
     loop {
         if let Err(e) = ir.handle().await {

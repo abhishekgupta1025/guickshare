@@ -110,6 +110,8 @@ pub struct InnerState {
     pub payload_buffers: HashMap<i64, Vec<u8>>,
     /// Last state/time a progress update went out, for throttling.
     pub last_inform: Option<(TransferState, std::time::Instant)>,
+    /// The link this session currently runs over.
+    pub medium: Option<info::TransferMedium>,
 }
 
 /// Progress updates go out at most this often per transfer; state changes
@@ -200,6 +202,7 @@ mod throttle_tests {
                 saved_paths: None,
                 total_bytes: total,
                 ack_bytes: ack,
+                medium: None,
             }),
             ..Default::default()
         }

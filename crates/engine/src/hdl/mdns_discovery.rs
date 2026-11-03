@@ -88,23 +88,8 @@ impl MDnsDiscovery {
                                             continue;
                                         }
                                     };
-                                    // Hidden adverts carry no name: label by type plus a
-                                    // short, stable suffix so two such phones stay distinct.
-                                    let dn = dn.unwrap_or_else(|| {
-                                        let kind = match dt {
-                                            DeviceType::Phone => "Android phone",
-                                            DeviceType::Tablet => "Android tablet",
-                                            DeviceType::Laptop => "Laptop",
-                                            DeviceType::Unknown => "Nearby device",
-                                        };
-                                        let tag: String = info
-                                            .get_fullname()
-                                            .chars()
-                                            .take(4)
-                                            .collect::<String>()
-                                            .to_uppercase();
-                                        format!("{kind} ({tag})")
-                                    });
+                                    // Hidden adverts carry no name; the UI labels these by
+                                    // device type until the handshake reveals the real name.
 
                                     let ip_port = format!("{ip}:{port}");
                                     let fullname = info.get_fullname().to_string();
@@ -112,7 +97,7 @@ impl MDnsDiscovery {
                                         let ei = EndpointInfo {
                                             fullname: fullname.clone(),
                                             id: ip_port,
-                                            name: Some(dn),
+                                            name: dn,
                                             ip: Some(ip.to_string()),
                                             port: Some(port.to_string()),
                                             rtype: Some(dt),

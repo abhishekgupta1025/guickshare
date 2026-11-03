@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -73,6 +74,34 @@ mod dest_name_tests {
 /// Pick the on-disk name for a received file: keep the sender's name, but if its
 /// extension is missing or generic (e.g. a `.tmp` cache file), fix it from the
 /// declared MIME type so e.g. a PDF sent as `cache123.tmp` lands as `cache123.pdf`.
+/// Networks (by this PC's /24) where a Wi-Fi LAN upgrade recently failed.
+/// Guest networks often isolate clients: both devices share a subnet, yet
+/// can't connect. Each futile LAN offer costs 10-15 s, and Android holds back
+/// the transfer request (the file list) while an upgrade is in flight, so a
+/// remembered failure skips straight to the hotspot path (which waits for
+/// consent) and the request shows up at once.
+static LAN_FAILED: std::sync::LazyLock<std::sync::Mutex<HashMap<[u8; 3], std::time::Instant>>> =
+    std::sync::LazyLock::new(Default::default);
+const LAN_FAILURE_MEMORY: Duration = Duration::from_secs(3600);
+
+fn network_key() -> Option<[u8; 3]> {
+    crate::utils::local_ipv4().map(|ip| [ip[0], ip[1], ip[2]])
+}
+
+fn remember_lan_result(ok: bool) {
+    let (Some(key), Ok(mut map)) = (network_key(), LAN_FAILED.lock()) else { return };
+    if ok {
+        map.remove(&key);
+    } else {
+        map.insert(key, std::time::Instant::now());
+    }
+}
+
+fn lan_recently_failed() -> bool {
+    let (Some(key), Ok(map)) = (network_key(), LAN_FAILED.lock()) else { return false };
+    map.get(&key).is_some_and(|at| at.elapsed() < LAN_FAILURE_MEMORY)
+}
+
 /// Reduce a peer-supplied file name to a single, harmless path component.
 ///
 /// The name comes straight off the wire from an untrusted device. Without this,
@@ -293,6 +322,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
 
     /// Enable Wi-Fi bandwidth upgrade for this (BLE) session.
     pub fn set_bwu_tcp_port(&mut self, port: u16) {
+        // Diagnostics: GUICKSHARE_NO_BWU=1 keeps BLE sessions on BLE, to
+        // measure raw Bluetooth throughput without upgrade attempts.
+        if std::env::var_os("GUICKSHARE_NO_BWU").is_some() {
+            return;
+        }
         self.bwu_tcp_port = Some(port);
     }
 
@@ -330,6 +364,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
         self.bwu_attempts = self.bwu_attempts.saturating_add(1);
         if !self.bwu_try_hotspot {
             self.lan_failures = self.lan_failures.saturating_add(1);
+            remember_lan_result(false);
         }
         let accepted = self.consent_given || self.state.state == TransferState::ReceivingFiles;
         let lan_plausible = crate::utils::local_ipv4().is_some();
@@ -1568,6 +1603,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                 pin_code: self.state.pin_code.clone(),
                 total_bytes,
                 ack_bytes: Default::default(),
+                medium: None,
             };
 
             info!("Asking for user consent: {:?}", metadata);
@@ -1595,6 +1631,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                         payload: Default::default(),
                         total_bytes: Default::default(),
                         ack_bytes: Default::default(),
+                        medium: None,
                     };
 
                     info!("Asking for user consent: {:?}", metadata);
@@ -1621,6 +1658,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                         payload: Default::default(),
                         total_bytes: Default::default(),
                         ack_bytes: Default::default(),
+                        medium: None,
                     };
 
                     info!("Asking for user consent: {:?}", metadata);
@@ -1656,6 +1694,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                 payload: Default::default(),
                 total_bytes: Default::default(),
                 ack_bytes: Default::default(),
+                medium: None,
             };
 
             self.update_state(
@@ -2042,6 +2081,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
         F: FnOnce(&mut InnerState),
     {
         f(&mut self.state);
+        let medium = self.state.medium;
+        if let Some(m) = self.state.transfer_metadata.as_mut() {
+            m.medium = medium;
+        }
 
         if !inform || !self.state.should_inform() {
             return;
@@ -2166,6 +2209,10 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                 Some(ip) => !crate::utils::same_subnet(ip),
                 None => crate::utils::local_ipv4().is_none(),
             };
+            if !self.bwu_try_hotspot && lan_recently_failed() {
+                info!("BWU: Wi-Fi LAN failed on this network recently (client isolation?); using the hotspot path");
+                self.bwu_try_hotspot = true;
+            }
         }
         if self.bwu_try_hotspot {
             // Hosting a hotspot tears this machine off its own Wi-Fi -- don't
@@ -2277,6 +2324,8 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         // Swap to the TCP channel; the payload loop resumes over Wi-Fi.
         self.socket = crate::hdl::MigratableStream::Tcp(tcp);
         info!("BWU: upgraded to Wi-Fi-LAN; payload continues over TCP");
+        remember_lan_result(true);
+        self.state.medium = Some(crate::hdl::info::TransferMedium::WifiLan);
         // Announce ourselves on the new channel (both sides restart keep-alives
         // after a channel switch); also un-sticks a sender waiting to see the
         // receiver's traffic before resuming the payload.
@@ -2416,6 +2465,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         self.hotspot_guard = Some(guard);
         self.socket = crate::hdl::MigratableStream::Tcp(tcp);
         info!("BWU: upgraded to our hosted hotspot; payload continues over TCP");
+        self.state.medium = Some(crate::hdl::info::TransferMedium::HostedHotspot);
         // Announce ourselves on the new channel (both sides restart keep-alives
         // after a channel switch); also un-sticks a sender waiting to see the
         // receiver's traffic before resuming the payload.

@@ -1,7 +1,7 @@
 //! The main window: send panel, nearby devices, transfers, and settings.
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
@@ -12,7 +12,7 @@ use gpui_kit::component::{ActiveTheme, Disableable, Selectable, Sizable, Theme, 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use rqs_lib::channel::{MessageClient, TransferAction, TransferKind};
-use rqs_lib::hdl::info::{TransferMetadata, TransferPayload};
+use rqs_lib::hdl::info::{TransferMedium, TransferMetadata, TransferPayload};
 use rqs_lib::{BluetoothState, DeviceType, EndpointInfo, OutboundPayload, SendInfo, TransferState};
 
 use crate::bridge::{Command, EngineEvent, EngineHandle};
@@ -62,6 +62,11 @@ struct Transfer {
     rate: Option<Rate>,
     /// Inbound: "always accept from this device" checkbox.
     trust_sender: bool,
+    /// Bytes acknowledged at the last progress, and when, to spot pauses.
+    last_progress: Option<(u64, Instant)>,
+    /// When the transfer moved from Bluetooth to Wi-Fi. Phones keep reading
+    /// the old channel for ~10 s after that, so a pause here is expected.
+    switched_at: Option<Instant>,
 }
 
 impl Transfer {
@@ -127,6 +132,9 @@ pub struct QuickShareApp {
     tray: Option<Tray>,
     tray_state: TrayState,
     _tray_actions: Task<()>,
+    /// Re-renders once a second during transfers, so pause hints and
+    /// speed/ETA stay current even when no progress events arrive.
+    _ticker: Task<()>,
 }
 
 impl QuickShareApp {
@@ -195,6 +203,20 @@ impl QuickShareApp {
             }
         });
 
+        let ticker = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.transfers.iter().any(|t| t.is_active()) {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+
         let this = Self {
             engine,
             settings,
@@ -223,6 +245,7 @@ impl QuickShareApp {
             tray,
             tray_state,
             _tray_actions: tray_actions,
+            _ticker: ticker,
         };
         this.apply_quit_mode(cx);
         this
@@ -327,7 +350,7 @@ impl QuickShareApp {
             .endpoints
             .iter()
             .find(|e| e.id == id)
-            .and_then(|e| e.name.clone())
+            .map(endpoint_label)
             .unwrap_or_else(|| "Unknown device".into());
 
         let idx = match self.transfers.iter().position(|t| t.id == id && !t.is_done()) {
@@ -344,6 +367,8 @@ impl QuickShareApp {
                         fallback_name,
                         rate: None,
                         trust_sender: false,
+                        last_progress: None,
+                        switched_at: None,
                     },
                 );
                 0
@@ -356,6 +381,18 @@ impl QuickShareApp {
             t.state = state;
         }
         if let Some(meta) = client.metadata {
+            let now = Instant::now();
+            let prev_medium = t.meta.as_ref().and_then(|m| m.medium);
+            if prev_medium == Some(TransferMedium::Bluetooth)
+                && meta.medium.is_some_and(|m| m != TransferMedium::Bluetooth)
+            {
+                t.switched_at = Some(now);
+                // Start the speed average afresh on the new link.
+                t.rate = None;
+            }
+            if t.last_progress.is_none_or(|(b, _)| meta.ack_bytes > b) {
+                t.last_progress = Some((meta.ack_bytes, now));
+            }
             // Speed bookkeeping.
             if t.is_active() {
                 let now = Instant::now();
@@ -447,9 +484,12 @@ impl QuickShareApp {
     /// but never swap a card's identity while connecting to it.
     fn visible_devices(&self) -> Vec<&EndpointInfo> {
         let mut out: Vec<&EndpointInfo> = Vec::new();
+        // Nameless (hidden) phones can't be matched up by name, so each stays
+        // its own entry (keyed by endpoint id).
+        let key = |e: &EndpointInfo| e.name.clone().unwrap_or_else(|| format!("id:{}", e.id));
         for ei in &self.endpoints {
-            let name = ei.name.as_deref().unwrap_or("Unknown");
-            if let Some(pos) = out.iter().position(|o| o.name.as_deref().unwrap_or("Unknown") == name) {
+            let name = key(ei);
+            if let Some(pos) = out.iter().position(|o| key(o) == name) {
                 let existing = out[pos];
                 if self.connecting_id.as_deref() == Some(existing.id.as_str()) {
                     continue;
@@ -702,6 +742,7 @@ fn show_window(this: &WeakEntity<QuickShareApp>, cx: &mut AsyncApp) {
 /// Keeps the app state alive for the whole process. Without it the only
 /// strong reference is the window's, so closing the window would drop the
 /// state and stop the engine while the process (and tray) lived on.
+#[allow(dead_code)] // held only to keep the state alive; never read
 pub struct AppState(pub Entity<QuickShareApp>);
 impl Global for AppState {}
 
@@ -813,6 +854,49 @@ fn human_duration(secs: f64) -> String {
     } else {
         format!("{s}s")
     }
+}
+
+/// A device-list label: the name, or its type for phones that hide it.
+fn endpoint_label(ei: &EndpointInfo) -> String {
+    ei.name.clone().unwrap_or_else(|| {
+        match ei.rtype {
+            Some(DeviceType::Phone) => "Android phone",
+            Some(DeviceType::Tablet) => "Android tablet",
+            Some(DeviceType::Laptop) => "Laptop",
+            _ => "Nearby device",
+        }
+        .to_string()
+    })
+}
+
+fn medium_label(m: TransferMedium) -> &'static str {
+    match m {
+        TransferMedium::WifiLan => "Wi-Fi (same network)",
+        TransferMedium::Bluetooth => "Bluetooth",
+        TransferMedium::HostedHotspot => "Wi-Fi hotspot from this PC",
+        TransferMedium::PeerNetwork => "the phone's Wi-Fi",
+    }
+}
+
+/// "via <link>", plus why progress is paused when that's expected.
+fn link_note(t: &Transfer) -> Option<String> {
+    let medium = t.meta.as_ref().and_then(|m| m.medium)?;
+    let via = format!("via {}", medium_label(medium));
+    if !t.is_active() {
+        return (t.state == TransferState::Finished).then_some(via);
+    }
+    let paused_for = t.last_progress.map(|(_, at)| at.elapsed()).unwrap_or_default();
+    let just_switched = t.switched_at.is_some_and(|at| at.elapsed() < Duration::from_secs(25));
+    let note = if just_switched && paused_for >= Duration::from_secs(2) {
+        format!("{via} · switching to Wi-Fi; phones take about 10 seconds to move over…")
+    } else if medium == TransferMedium::Bluetooth {
+        format!("{via} · slow, until Wi-Fi is available")
+    } else if paused_for >= Duration::from_secs(8) {
+        format!("{via} · waiting for the other device…")
+    } else {
+        via
+    };
+    Some(note)
 }
 
 fn device_glyph(t: Option<&DeviceType>) -> &'static str {
@@ -1192,12 +1276,16 @@ impl QuickShareApp {
                         .child(
                             v_flex()
                                 .flex_1()
-                                .child(ei.name.clone().unwrap_or_else(|| "Unknown".into()))
+                                .child(endpoint_label(ei))
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child(if ble { "via Bluetooth" } else { "on this network" }),
+                                        .child(match (ble, ei.name.is_some()) {
+                                            (true, _) => "via Bluetooth",
+                                            (false, true) => "on this network",
+                                            (false, false) => "on this network · name appears once connected",
+                                        }),
                                 ),
                         )
                         .when(connecting, |d| {
@@ -1275,6 +1363,10 @@ impl QuickShareApp {
                     ),
             );
 
+        if let Some(note) = link_note(t) {
+            card = card.child(div().text_xs().text_color(theme.muted_foreground).child(note));
+        }
+
         if let Some(summary) = meta.and_then(payload_summary) {
             card = card.child(div().text_sm().truncate().child(summary));
         }
@@ -1312,12 +1404,14 @@ impl QuickShareApp {
             if let Some(r) = t.rate
                 && r.bytes_per_sec > 0.0
             {
-                let remaining = (m.total_bytes.saturating_sub(m.ack_bytes)) as f64 / r.bytes_per_sec;
-                detail.push_str(&format!(
-                    " · {}/s · {} left",
-                    human_bytes(r.bytes_per_sec),
-                    human_duration(remaining)
-                ));
+                detail.push_str(&format!(" · {}/s", human_bytes(r.bytes_per_sec)));
+                // On Bluetooth the rate is a trickle until the switch to
+                // Wi-Fi; an estimate from it ("5h left") would mislead.
+                if m.medium != Some(TransferMedium::Bluetooth) {
+                    let remaining =
+                        (m.total_bytes.saturating_sub(m.ack_bytes)) as f64 / r.bytes_per_sec;
+                    detail.push_str(&format!(" · {} left", human_duration(remaining)));
+                }
             }
             card = card
                 .child(Progress::new(SharedString::from(format!("progress-{ix}"))).value(pct))
