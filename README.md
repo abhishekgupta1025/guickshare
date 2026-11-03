@@ -64,6 +64,14 @@ fontconfig, freetype).
 - Hosting a hotspot briefly takes a single-radio PC off its Wi-Fi network.
 - No system tray or desktop notifications yet.
 
+## AI-assisted development
+
+Parts of GuickShare, including the GPUI frontend and the engine security
+fixes, were written with [Claude](https://www.anthropic.com/claude)
+(Anthropic) under the maintainer's direction. The path-traversal issue in the
+upstream engine was found during that work. Commits with AI involvement carry
+a `Co-Authored-By: Claude` trailer.
+
 ## License
 
 GPL-3.0-only (inherited from the engine). The `.proto` files in `crates/engine/src/proto_src` are Copyright Google LLC under Apache-2.0, which is GPL-3.0-compatible; their headers are kept.
