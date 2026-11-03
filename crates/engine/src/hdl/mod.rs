@@ -111,6 +111,12 @@ pub struct InnerState {
 /// Progress updates go out at most this often per transfer; state changes
 /// and completion always go out. The UI can't show more, and every message
 /// lands on a shared broadcast bus that each session must drain.
+/// A session with no inbound bytes for this long is dead. Peers send
+/// KEEP_ALIVE every 5-10 s (observed: Android GMS), so this only fires when
+/// the other side is gone; it releases the partial file, any hosted
+/// hotspot, and stops the UI from showing "Receiving..." forever.
+pub(crate) const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
 pub(crate) const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 impl InnerState {

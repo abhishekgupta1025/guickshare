@@ -551,8 +551,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                     }
                 }
             },
-            h = stream_read_exact(&mut self.socket, &mut length_buf) => {
-                h?;
+            h = tokio::time::timeout(crate::hdl::IDLE_TIMEOUT, stream_read_exact(&mut self.socket, &mut length_buf)) => {
+                match h {
+                    Ok(r) => r?,
+                    Err(_) => {
+                        warn!("transfer {}: no data from the peer for {}s; ending the session", self.state.id, crate::hdl::IDLE_TIMEOUT.as_secs());
+                        self.update_state(|e| e.state = TransferState::Disconnected, true).await;
+                        return Err(anyhow!("peer idle timeout"));
+                    }
+                }
 
                 self._handle(length_buf).await?
             }
