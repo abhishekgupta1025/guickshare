@@ -1,0 +1,1363 @@
+//! The main window: send panel, nearby devices, transfers, and settings.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use rqs_lib::channel::{MessageClient, TransferAction, TransferKind};
+use rqs_lib::hdl::info::{TransferMetadata, TransferPayload};
+use rqs_lib::{BluetoothState, DeviceType, EndpointInfo, OutboundPayload, SendInfo, TransferState};
+
+use crate::bridge::{Command, EngineEvent, EngineHandle};
+use crate::firewall::{self, Firewall};
+use crate::settings::Settings;
+
+actions!(quickshare, [Paste, Quit]);
+
+pub const KEY_CONTEXT: &str = "QuickShare";
+
+/// Trust is by device name (Quick Share's "Everyone" mode offers no verifiable
+/// identity), and names can be spoofed. Bound the damage: anything larger
+/// than this still asks, even from a trusted name.
+const AUTO_ACCEPT_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-v", Paste, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-q", Quit, Some(KEY_CONTEXT)),
+    ]);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum EngineStatus {
+    Starting,
+    Running,
+    Failed,
+}
+
+/// Rolling transfer-speed estimate (exponential moving average).
+#[derive(Clone, Copy)]
+struct Rate {
+    at: Instant,
+    bytes: u64,
+    bytes_per_sec: f64,
+}
+
+struct Transfer {
+    id: String,
+    kind: TransferKind,
+    state: TransferState,
+    meta: Option<TransferMetadata>,
+    /// Name to show before the handshake delivers metadata.
+    fallback_name: String,
+    rate: Option<Rate>,
+    /// Inbound: "always accept from this device" checkbox.
+    trust_sender: bool,
+}
+
+impl Transfer {
+    fn peer_name(&self) -> String {
+        self.meta
+            .as_ref()
+            .and_then(|m| m.source.as_ref())
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| self.fallback_name.clone())
+    }
+
+    fn is_done(&self) -> bool {
+        matches!(
+            self.state,
+            TransferState::Finished
+                | TransferState::Cancelled
+                | TransferState::Rejected
+                | TransferState::Disconnected
+        )
+    }
+
+    fn is_active(&self) -> bool {
+        matches!(self.state, TransferState::SendingFiles | TransferState::ReceivingFiles)
+    }
+}
+
+pub struct QuickShareApp {
+    engine: EngineHandle,
+    settings: Settings,
+    status: EngineStatus,
+    status_detail: Option<String>,
+
+    /// Raw discovery results, keyed by endpoint id.
+    endpoints: Vec<EndpointInfo>,
+    transfers: Vec<Transfer>,
+    /// Files queued to send.
+    outgoing: Vec<PathBuf>,
+    /// One outbound at a time: a second parallel session wedges the phone's
+    /// Nearby stack. Cleared on the transfer's first event or its failure.
+    connecting_id: Option<String>,
+    nearby_hint: bool,
+    bluetooth: Option<BluetoothState>,
+    bluetooth_busy: bool,
+    lan_port: u32,
+    firewall: Firewall,
+    firewall_busy: bool,
+    firewall_msg: Option<String>,
+
+    show_settings: bool,
+    name_input: Entity<InputState>,
+    focus: FocusHandle,
+    _events: Task<()>,
+}
+
+impl QuickShareApp {
+    pub fn new(
+        engine: EngineHandle,
+        events: async_channel::Receiver<EngineEvent>,
+        settings: Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let current_name = settings.device_name.clone().unwrap_or_default();
+        let name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Leave empty to use the hostname")
+                .default_value(current_name)
+        });
+
+        let events = cx.spawn(async move |this, cx| {
+            while let Ok(ev) = events.recv().await {
+                let alive = this.update(cx, |this, cx| {
+                    this.on_engine_event(ev);
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+
+        Self {
+            engine,
+            settings,
+            status: EngineStatus::Starting,
+            status_detail: None,
+            endpoints: Vec::new(),
+            transfers: Vec::new(),
+            outgoing: Vec::new(),
+            connecting_id: None,
+            nearby_hint: false,
+            bluetooth: None,
+            bluetooth_busy: false,
+            lan_port: 0,
+            firewall: firewall::detect(),
+            firewall_busy: false,
+            firewall_msg: None,
+            show_settings: false,
+            name_input,
+            focus,
+            _events: events,
+        }
+    }
+
+    // ---------------------------------------------------------------- engine
+
+    fn on_engine_event(&mut self, ev: EngineEvent) {
+        match ev {
+            EngineEvent::Started { port } => {
+                self.lan_port = port;
+                self.status = EngineStatus::Running;
+                self.status_detail = None;
+                // Discovery restarts after a rename-triggered restart.
+                if !self.outgoing.is_empty() {
+                    self.engine.send(Command::StartDiscovery);
+                }
+            }
+            EngineEvent::StartFailed(e) => {
+                self.status = EngineStatus::Failed;
+                self.status_detail = Some(e);
+            }
+            EngineEvent::Bluetooth(state) => {
+                self.bluetooth_busy = false;
+                self.bluetooth = Some(state);
+            }
+            EngineEvent::NearbySharing => self.nearby_hint = !self.settings.visible,
+            EngineEvent::Endpoint(ei) => self.on_endpoint(ei),
+            EngineEvent::Transfer { id, client } => self.on_transfer(id, client),
+        }
+    }
+
+    fn on_endpoint(&mut self, ei: EndpointInfo) {
+        let idx = self.endpoints.iter().position(|e| e.id == ei.id);
+        if ei.present == Some(false) {
+            if let Some(i) = idx {
+                self.endpoints.remove(i);
+            }
+            return;
+        }
+        match idx {
+            Some(i) => self.endpoints[i] = ei,
+            None => self.endpoints.push(ei),
+        }
+    }
+
+    fn on_transfer(&mut self, id: String, client: MessageClient) {
+        if self.connecting_id.as_deref() == Some(id.as_str()) {
+            self.connecting_id = None;
+        }
+
+        let fallback_name = self
+            .endpoints
+            .iter()
+            .find(|e| e.id == id)
+            .and_then(|e| e.name.clone())
+            .unwrap_or_else(|| "Unknown device".into());
+
+        let idx = match self.transfers.iter().position(|t| t.id == id && !t.is_done()) {
+            Some(i) => i,
+            None => {
+                // A fresh session (or a reused id after a finished one).
+                self.transfers.insert(
+                    0,
+                    Transfer {
+                        id: id.clone(),
+                        kind: client.kind.clone(),
+                        state: TransferState::Initial,
+                        meta: None,
+                        fallback_name,
+                        rate: None,
+                        trust_sender: false,
+                    },
+                );
+                0
+            }
+        };
+
+        let t = &mut self.transfers[idx];
+        if let Some(state) = client.state {
+            t.state = state;
+        }
+        if let Some(meta) = client.metadata {
+            // Speed bookkeeping.
+            if t.is_active() {
+                let now = Instant::now();
+                t.rate = Some(match t.rate {
+                    None => Rate { at: now, bytes: meta.ack_bytes, bytes_per_sec: 0.0 },
+                    Some(r) => {
+                        let dt = now.duration_since(r.at).as_secs_f64();
+                        if dt >= 0.25 && meta.ack_bytes >= r.bytes {
+                            let inst = (meta.ack_bytes - r.bytes) as f64 / dt;
+                            let bps = if r.bytes_per_sec > 0.0 {
+                                r.bytes_per_sec * 0.7 + inst * 0.3
+                            } else {
+                                inst
+                            };
+                            Rate { at: now, bytes: meta.ack_bytes, bytes_per_sec: bps }
+                        } else {
+                            r
+                        }
+                    }
+                });
+            }
+            t.meta = Some(meta);
+        }
+
+        // A Wi-Fi endpoint that failed to connect is stale (the device left the
+        // network). Drop it so the BLE entry for the same phone shows instead.
+        if t.kind == TransferKind::Outbound && t.state == TransferState::Disconnected {
+            let stale = self
+                .endpoints
+                .iter()
+                .position(|e| e.id == id && e.ble_addr.is_none());
+            if let Some(i) = stale {
+                self.endpoints.remove(i);
+            }
+        }
+
+        // Auto-accept from trusted devices.
+        let t = &self.transfers[idx];
+        if t.kind == TransferKind::Inbound
+            && t.state == TransferState::WaitingForUserConsent
+            && self.settings.is_trusted(&t.peer_name())
+            && t.meta.as_ref().is_some_and(|m| m.total_bytes <= AUTO_ACCEPT_MAX_BYTES)
+        {
+            self.engine.send(Command::Action {
+                id: t.id.clone(),
+                action: TransferAction::ConsentAccept,
+            });
+        }
+    }
+
+    // ---------------------------------------------------------------- sending
+
+    /// One card per physical device: the same phone often shows up over both
+    /// mDNS and BLE. Prefer the Wi-Fi entry (direct TCP beats a BLE handshake),
+    /// but never swap a card's identity while connecting to it.
+    fn visible_devices(&self) -> Vec<&EndpointInfo> {
+        let mut out: Vec<&EndpointInfo> = Vec::new();
+        for ei in &self.endpoints {
+            let name = ei.name.as_deref().unwrap_or("Unknown");
+            if let Some(pos) = out.iter().position(|o| o.name.as_deref().unwrap_or("Unknown") == name) {
+                let existing = out[pos];
+                if self.connecting_id.as_deref() == Some(existing.id.as_str()) {
+                    continue;
+                }
+                if existing.ble_addr.is_some() && ei.ble_addr.is_none() {
+                    out[pos] = ei;
+                }
+                continue;
+            }
+            out.push(ei);
+        }
+        out
+    }
+
+    fn add_outgoing(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        let was_empty = self.outgoing.is_empty();
+        for p in paths {
+            if p.is_file() && !self.outgoing.contains(&p) {
+                self.outgoing.push(p);
+            }
+        }
+        if was_empty && !self.outgoing.is_empty() {
+            self.engine.send(Command::StartDiscovery);
+        }
+    }
+
+    fn clear_outgoing(&mut self) {
+        self.outgoing.clear();
+        self.endpoints.clear();
+        self.engine.send(Command::StopDiscovery);
+    }
+
+    fn send_to(&mut self, endpoint_id: &str) {
+        if self.connecting_id.is_some() || self.outgoing.is_empty() {
+            return;
+        }
+        let Some(ei) = self.endpoints.iter().find(|e| e.id == endpoint_id) else {
+            return;
+        };
+        let ble = ei.ble_addr.is_some();
+        let addr = match (&ei.ip, &ei.port) {
+            (Some(ip), Some(port)) => format!("{ip}:{port}"),
+            _ if ble => String::new(),
+            _ => return,
+        };
+        let files = self
+            .outgoing
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        self.connecting_id = Some(ei.id.clone());
+        self.engine.send(Command::Send(SendInfo {
+            id: ei.id.clone(),
+            name: ei.name.clone().unwrap_or_else(|| "Unknown".into()),
+            addr,
+            ob: OutboundPayload::Files(files),
+            ble,
+        }));
+    }
+
+    fn pick_files(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Send".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.add_outgoing(paths);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Ctrl+V: copied files are shared as-is; copied text becomes a .txt file
+    /// (same behaviour as Quick Share for Windows).
+    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if self.show_settings {
+            return;
+        }
+        let Some(item) = cx.read_from_clipboard() else { return };
+        let mut paths = Vec::new();
+        for entry in item.entries() {
+            if let ClipboardEntry::ExternalPaths(p) = entry {
+                paths.extend(p.paths().iter().cloned());
+            }
+        }
+        if paths.is_empty() {
+            if let Some(text) = item.text().filter(|t| !t.trim().is_empty()) {
+                // A text that is a list of existing file paths (some file
+                // managers copy that way) is treated as files.
+                let as_paths: Vec<PathBuf> = text
+                    .lines()
+                    .map(|l| PathBuf::from(l.trim().trim_start_matches("file://")))
+                    .collect();
+                if as_paths.iter().all(|p| p.is_file()) {
+                    paths = as_paths;
+                } else if let Some(p) = write_text_payload(&text) {
+                    paths.push(p);
+                }
+            }
+        }
+        self.add_outgoing(paths);
+        cx.notify();
+    }
+
+    // ---------------------------------------------------------------- settings
+
+    fn set_visible(&mut self, visible: bool) {
+        self.settings.visible = visible;
+        self.settings.save();
+        self.nearby_hint = false;
+        self.engine.send(Command::SetVisible(visible));
+    }
+
+    fn save_device_name(&mut self, cx: &mut Context<Self>) {
+        let name = self.name_input.read(cx).value().trim().to_string();
+        let new = (!name.is_empty()).then_some(name);
+        if new == self.settings.device_name {
+            return;
+        }
+        self.settings.device_name = new.clone();
+        self.settings.save();
+        let effective = new.unwrap_or_else(hostname);
+        self.status = EngineStatus::Starting;
+        self.endpoints.clear();
+        self.engine.send(Command::Rename(effective));
+    }
+
+    fn pick_download_dir(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(mut paths))) = rx.await
+                && let Some(dir) = paths.pop()
+            {
+                let _ = this.update(cx, |this, cx| {
+                    this.settings.download_dir = Some(dir.clone());
+                    this.settings.save();
+                    this.engine.send(Command::SetDownloadDir(dir));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn enable_bluetooth(&mut self) {
+        self.bluetooth_busy = true;
+        self.status = EngineStatus::Starting;
+        self.endpoints.clear();
+        self.engine.send(Command::EnableBluetooth);
+    }
+
+    fn allow_firewall(&mut self, cx: &mut Context<Self>) {
+        let fw = self.firewall;
+        self.firewall_busy = true;
+        self.firewall_msg = None;
+        let task = cx.background_executor().spawn(async move { firewall::allow_ports(fw) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.firewall_busy = false;
+                match result {
+                    Ok(()) => {
+                        this.settings.firewall_rule_added = true;
+                        this.settings.save();
+                        this.firewall_msg = Some("Firewall rule added.".into());
+                    }
+                    Err(e) => this.firewall_msg = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn respond(&mut self, id: &str, accept: bool) {
+        let Some(t) = self.transfers.iter().find(|t| t.id == id && !t.is_done()) else {
+            return;
+        };
+        if accept && t.trust_sender {
+            let name = t.peer_name();
+            if !self.settings.is_trusted(&name) {
+                self.settings.trusted_devices.push(name);
+                self.settings.save();
+            }
+        }
+        self.engine.send(Command::Action {
+            id: id.to_string(),
+            action: if accept {
+                TransferAction::ConsentAccept
+            } else {
+                TransferAction::ConsentDecline
+            },
+        });
+    }
+}
+
+// -------------------------------------------------------------------- helpers
+
+pub fn hostname() -> String {
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Linux PC".into())
+}
+
+fn write_text_payload(text: &str) -> Option<PathBuf> {
+    let dir = dirs::cache_dir()?.join("guickshare").join("outgoing");
+    std::fs::create_dir_all(&dir).ok()?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let path = dir.join(format!("Shared text {stamp}.txt"));
+    std::fs::write(&path, text).ok()?;
+    Some(path)
+}
+
+fn human_bytes(b: f64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = b;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 { format!("{v:.0} {}", UNITS[u]) } else { format!("{v:.1} {}", UNITS[u]) }
+}
+
+fn human_duration(secs: f64) -> String {
+    let s = secs.round() as u64;
+    if s >= 3600 {
+        format!("{}h {}m", s / 3600, (s % 3600) / 60)
+    } else if s >= 60 {
+        format!("{}m {}s", s / 60, s % 60)
+    } else {
+        format!("{s}s")
+    }
+}
+
+fn device_glyph(t: Option<&DeviceType>) -> &'static str {
+    match t {
+        Some(DeviceType::Phone) => "📱",
+        Some(DeviceType::Tablet) => "📲",
+        Some(DeviceType::Laptop) => "💻",
+        _ => "📡",
+    }
+}
+
+fn state_label(t: &Transfer) -> String {
+    let inbound = t.kind == TransferKind::Inbound;
+    match t.state {
+        TransferState::Initial
+        | TransferState::ReceivedConnectionRequest
+        | TransferState::SentUkeyServerInit
+        | TransferState::SentUkeyClientInit
+        | TransferState::SentUkeyClientFinish
+        | TransferState::SentPairedKeyEncryption
+        | TransferState::ReceivedUkeyClientFinish
+        | TransferState::SentConnectionResponse
+        | TransferState::SentPairedKeyResult
+        | TransferState::ReceivedPairedKeyResult => "Connecting…".into(),
+        TransferState::SentIntroduction => "Waiting for the other device to accept…".into(),
+        TransferState::WaitingForUserConsent => {
+            if inbound { "Wants to share with you".into() } else { "Waiting for acceptance…".into() }
+        }
+        TransferState::ReceivingFiles => "Receiving…".into(),
+        TransferState::SendingFiles => "Sending…".into(),
+        TransferState::Finished => if inbound { "Received".into() } else { "Sent".into() },
+        TransferState::Rejected => "Declined".into(),
+        TransferState::Cancelled => "Cancelled".into(),
+        TransferState::Disconnected => {
+            if !inbound && t.meta.as_ref().is_none_or(|m| m.ack_bytes == 0) {
+                // Typical causes: phone screen off, phone's Wi-Fi radio off,
+                // or a stale network entry.
+                "Couldn't connect. Keep the phone unlocked with Quick Share open, and its Wi-Fi turned on.".into()
+            } else {
+                "Connection lost".into()
+            }
+        }
+    }
+}
+
+fn payload_summary(meta: &TransferMetadata) -> Option<String> {
+    match meta.payload.as_ref()? {
+        TransferPayload::Files(files) => Some(match files.len() {
+            0 => "No files".into(),
+            1 => files[0].clone(),
+            n => format!("{} and {} more", files[0], n - 1),
+        }),
+        TransferPayload::Text(_) => Some("Text".into()),
+        TransferPayload::Url(u) => Some(u.clone()),
+        TransferPayload::Wifi { ssid, .. } => Some(format!("Wi-Fi network “{ssid}”")),
+    }
+}
+
+// --------------------------------------------------------------------- render
+
+impl Render for QuickShareApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+
+        v_flex()
+            .key_context(KEY_CONTEXT)
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(self.render_header(cx))
+            .child(
+                div()
+                    .id("body")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(if self.show_settings {
+                        self.render_settings(window, cx).into_any_element()
+                    } else {
+                        self.render_main(cx).into_any_element()
+                    }),
+            )
+    }
+}
+
+impl QuickShareApp {
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let name = self.settings.device_name.clone().unwrap_or_else(hostname);
+        let (dot, status) = match self.status {
+            EngineStatus::Starting => (theme.warning, "Starting…".to_string()),
+            EngineStatus::Running if self.settings.visible => {
+                (theme.success, format!("Visible to nearby devices as “{name}”"))
+            }
+            EngineStatus::Running => (theme.muted_foreground, "Hidden from nearby devices".into()),
+            EngineStatus::Failed => (
+                theme.danger,
+                format!("Couldn't start: {}", self.status_detail.clone().unwrap_or_default()),
+            ),
+        };
+
+        h_flex()
+            .px_4()
+            .py_3()
+            .gap_3()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("GuickShare"))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(div().size_2().rounded_full().bg(dot))
+                            .child(status),
+                    ),
+            )
+            .child(
+                Switch::new("visible")
+                    .label("Visible")
+                    .checked(self.settings.visible)
+                    .on_change(cx.listener(|this, v: &bool, _, cx| {
+                        this.set_visible(*v);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("settings")
+                    .ghost()
+                    .label(if self.show_settings { "Done" } else { "Settings" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.show_settings {
+                            this.save_device_name(cx);
+                        }
+                        this.show_settings = !this.show_settings;
+                        cx.notify();
+                    })),
+            )
+    }
+
+    fn render_main(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+
+        let mut body = v_flex().p_4().gap_4();
+
+        if self.bluetooth == Some(BluetoothState::Off) {
+            body = body.child(
+                h_flex()
+                    .p_3()
+                    .gap_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.warning)
+                    .child(div().flex_1().text_sm().child(
+                        "Bluetooth is off. You can only share with devices on the same Wi-Fi network.",
+                    ))
+                    .child(
+                        Button::new("bt-on")
+                            .small()
+                            .label("Turn on")
+                            .loading(self.bluetooth_busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.enable_bluetooth();
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        if self.firewall != Firewall::None && !self.settings.firewall_rule_added {
+            body = body.child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.warning)
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(div().flex_1().text_sm().child(format!(
+                                "{} is active and may block files sent to this PC.",
+                                self.firewall.name()
+                            )))
+                            .child(
+                                Button::new("fw-allow")
+                                    .small()
+                                    .label("Allow Quick Share")
+                                    .loading(self.firewall_busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.allow_firewall(cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("fw-dismiss")
+                                    .ghost()
+                                    .small()
+                                    .label("Dismiss")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.firewall_rule_added = true;
+                                        this.settings.save();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when_some(self.firewall_msg.clone(), |d, m| {
+                        d.child(div().text_xs().text_color(theme.muted_foreground).child(m))
+                    }),
+            );
+        }
+
+        if self.nearby_hint {
+            body = body.child(
+                h_flex()
+                    .p_3()
+                    .gap_3()
+                    .rounded_lg()
+                    .bg(theme.accent)
+                    .child(div().flex_1().text_sm().child("A nearby device is trying to share. Turn on visibility to receive."))
+                    .child(
+                        Button::new("make-visible")
+                            .primary()
+                            .small()
+                            .label("Turn on")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_visible(true);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        // ---- send panel
+        let drop_zone = div()
+            .id("drop-zone")
+            .p_4()
+            .rounded_lg()
+            .border_2()
+            .border_dashed()
+            .border_color(theme.border)
+            .drag_over::<ExternalPaths>(|style, _, _, cx| style.border_color(cx.theme().primary).bg(cx.theme().accent))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.add_outgoing(paths.paths().iter().cloned());
+                cx.notify();
+            }))
+            .child(if self.outgoing.is_empty() {
+                v_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Send files"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("Drop files here, paste with Ctrl+V, or choose them"),
+                    )
+                    .child(
+                        Button::new("choose")
+                            .primary()
+                            .label("Choose files…")
+                            .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
+                    )
+                    .into_any_element()
+            } else {
+                let total: u64 = self
+                    .outgoing
+                    .iter()
+                    .filter_map(|p| std::fs::metadata(p).ok())
+                    .map(|m| m.len())
+                    .sum();
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div().flex_1().font_weight(FontWeight::SEMIBOLD).child(format!(
+                                    "{} file{} · {}",
+                                    self.outgoing.len(),
+                                    if self.outgoing.len() == 1 { "" } else { "s" },
+                                    human_bytes(total as f64)
+                                )),
+                            )
+                            .child(
+                                Button::new("add-more")
+                                    .ghost()
+                                    .small()
+                                    .label("Add…")
+                                    .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
+                            )
+                            .child(
+                                Button::new("clear")
+                                    .ghost()
+                                    .small()
+                                    .label("Clear")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.clear_outgoing();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .children(self.outgoing.iter().take(6).map(|p| {
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .child(
+                                p.file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default(),
+                            )
+                    }))
+                    .when(self.outgoing.len() > 6, |d| {
+                        d.child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("…and {} more", self.outgoing.len() - 6)),
+                        )
+                    })
+                    .into_any_element()
+            });
+        body = body.child(drop_zone);
+
+        // ---- nearby devices
+        if !self.outgoing.is_empty() {
+            let devices = self.visible_devices();
+            let mut list = v_flex().gap_2().child(
+                h_flex()
+                    .gap_2()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Nearby devices"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("searching…"),
+                    ),
+            );
+            if devices.is_empty() {
+                list = list.child(
+                    div().text_sm().text_color(theme.muted_foreground).child(
+                        "Open Quick Share on your phone (or pull down Quick Settings → Quick Share) and keep the screen on.",
+                    ),
+                );
+            }
+            for ei in devices {
+                let id = ei.id.clone();
+                let ble = ei.ble_addr.is_some();
+                let connecting = self.connecting_id.as_deref() == Some(id.as_str());
+                let busy = self.connecting_id.is_some();
+                list = list.child(
+                    h_flex()
+                        .id(SharedString::from(format!("dev-{id}")))
+                        .p_3()
+                        .gap_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(theme.border)
+                        .when(!busy, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(theme.accent))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.send_to(&id);
+                                    cx.notify();
+                                }))
+                        })
+                        .child(div().text_xl().child(device_glyph(ei.rtype.as_ref())))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .child(ei.name.clone().unwrap_or_else(|| "Unknown".into()))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(if ble { "via Bluetooth" } else { "on this network" }),
+                                ),
+                        )
+                        .when(connecting, |d| {
+                            d.child(div().text_sm().text_color(theme.muted_foreground).child("Connecting…"))
+                        }),
+                );
+            }
+            body = body.child(list);
+        }
+
+        // ---- transfers
+        if !self.transfers.is_empty() {
+            body = body.child(
+                h_flex()
+                    .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Transfers"))
+                    .when(self.transfers.iter().any(|t| t.is_done()), |d| {
+                        d.child(
+                            Button::new("clear-done")
+                                .ghost()
+                                .small()
+                                .label("Clear finished")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.transfers.retain(|t| !t.is_done());
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            );
+            for (i, t) in self.transfers.iter().enumerate() {
+                body = body.child(self.render_transfer(i, t, cx));
+            }
+        }
+
+        body
+    }
+
+    fn render_transfer(&self, ix: usize, t: &Transfer, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let id = t.id.clone();
+        let inbound = t.kind == TransferKind::Inbound;
+        let meta = t.meta.as_ref();
+
+        let mut card = v_flex()
+            .p_3()
+            .gap_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().text_xl().child(device_glyph(
+                        meta.and_then(|m| m.source.as_ref()).map(|s| &s.device_type),
+                    )))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .child(
+                                div().font_weight(FontWeight::SEMIBOLD).child(format!(
+                                    "{} {}",
+                                    if inbound { "From" } else { "To" },
+                                    t.peer_name()
+                                )),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(match t.state {
+                                        TransferState::Finished => theme.success,
+                                        TransferState::Disconnected | TransferState::Rejected => theme.danger,
+                                        _ => theme.muted_foreground,
+                                    })
+                                    .child(state_label(t)),
+                            ),
+                    ),
+            );
+
+        if let Some(summary) = meta.and_then(payload_summary) {
+            card = card.child(div().text_sm().truncate().child(summary));
+        }
+
+        // PIN: both sides must show the same code.
+        if let Some(pin) = meta.and_then(|m| m.pin_code.clone())
+            && !t.is_done()
+            && !t.is_active()
+        {
+            card = card.child(
+                h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .child(div().text_color(theme.muted_foreground).child("PIN"))
+                    .child(div().font_weight(FontWeight::BOLD).child(pin))
+                    .child(
+                        div()
+                            .text_color(theme.muted_foreground)
+                            .child("· make sure it matches the other device"),
+                    ),
+            );
+        }
+
+        // Progress.
+        if let Some(m) = meta
+            && t.is_active()
+            && m.total_bytes > 0
+        {
+            let pct = (m.ack_bytes as f32 / m.total_bytes as f32 * 100.0).clamp(0.0, 100.0);
+            let mut detail = format!(
+                "{} of {}",
+                human_bytes(m.ack_bytes as f64),
+                human_bytes(m.total_bytes as f64)
+            );
+            if let Some(r) = t.rate
+                && r.bytes_per_sec > 0.0
+            {
+                let remaining = (m.total_bytes.saturating_sub(m.ack_bytes)) as f64 / r.bytes_per_sec;
+                detail.push_str(&format!(
+                    " · {}/s · {} left",
+                    human_bytes(r.bytes_per_sec),
+                    human_duration(remaining)
+                ));
+            }
+            card = card
+                .child(Progress::new(SharedString::from(format!("progress-{ix}"))).value(pct))
+                .child(div().text_xs().text_color(theme.muted_foreground).child(detail));
+        }
+
+        // Actions.
+        let mut actions = h_flex().gap_2().justify_end();
+        if inbound && t.state == TransferState::WaitingForUserConsent {
+            let trust = t.trust_sender;
+            let id_a = id.clone();
+            let id_d = id.clone();
+            let id_t = id.clone();
+            actions = actions
+                .child(
+                    div().flex_1().child(
+                        Checkbox::new(SharedString::from(format!("trust-{ix}")))
+                            .label("Always accept from this device")
+                            .checked(trust)
+                            .on_click(cx.listener(move |this, v: &bool, _, cx| {
+                                if let Some(t) = this.transfers.iter_mut().find(|t| t.id == id_t) {
+                                    t.trust_sender = *v;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("decline-{ix}")))
+                        .label("Decline")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.respond(&id_d, false);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("accept-{ix}")))
+                        .primary()
+                        .label("Accept")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.respond(&id_a, true);
+                            cx.notify();
+                        })),
+                );
+        } else if !t.is_done() && t.state != TransferState::Initial {
+            let id_c = id.clone();
+            actions = actions.child(
+                Button::new(SharedString::from(format!("cancel-{ix}")))
+                    .small()
+                    .label("Cancel")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.engine.send(Command::Action {
+                            id: id_c.clone(),
+                            action: TransferAction::TransferCancel,
+                        });
+                        cx.notify();
+                    })),
+            );
+        } else if t.state == TransferState::Finished && inbound {
+            if let Some(m) = meta {
+                match &m.payload {
+                    Some(TransferPayload::Files(_)) => {
+                        if let Some(first) = m.saved_paths.as_ref().and_then(|p| p.first()).cloned() {
+                            let single = m.saved_paths.as_ref().is_some_and(|p| p.len() == 1);
+                            if single {
+                                let f = PathBuf::from(&first);
+                                actions = actions.child(
+                                    Button::new(SharedString::from(format!("open-{ix}")))
+                                        .small()
+                                        .label("Open")
+                                        .on_click(move |_, _, cx| cx.open_with_system(&f)),
+                                );
+                            }
+                            let f = PathBuf::from(first);
+                            actions = actions.child(
+                                Button::new(SharedString::from(format!("reveal-{ix}")))
+                                    .small()
+                                    .label("Show in folder")
+                                    .on_click(move |_, _, cx| cx.reveal_path(&f)),
+                            );
+                        } else if let Some(dir) = m.destination.clone() {
+                            let d = PathBuf::from(dir);
+                            actions = actions.child(
+                                Button::new(SharedString::from(format!("folder-{ix}")))
+                                    .small()
+                                    .label("Open folder")
+                                    .on_click(move |_, _, cx| cx.open_with_system(&d)),
+                            );
+                        }
+                    }
+                    Some(TransferPayload::Text(s)) | Some(TransferPayload::Url(s)) => {
+                        card = card.child(
+                            div()
+                                .p_2()
+                                .rounded_md()
+                                .bg(theme.muted)
+                                .text_sm()
+                                .child(s.chars().take(500).collect::<String>()),
+                        );
+                        let text = s.clone();
+                        actions = actions.child(
+                            Button::new(SharedString::from(format!("copy-{ix}")))
+                                .small()
+                                .label("Copy")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
+                                }),
+                        );
+                        if matches!(m.payload, Some(TransferPayload::Url(_))) {
+                            let url = s.clone();
+                            actions = actions.child(
+                                Button::new(SharedString::from(format!("openurl-{ix}")))
+                                    .small()
+                                    .label("Open link")
+                                    .on_click(move |_, _, cx| cx.open_url(&url)),
+                            );
+                        }
+                    }
+                    Some(TransferPayload::Wifi { ssid, password, .. }) => {
+                        card = card.child(
+                            div().text_sm().child(format!("Network: {ssid}")),
+                        );
+                        let pw = password.clone();
+                        actions = actions.child(
+                            Button::new(SharedString::from(format!("copypw-{ix}")))
+                                .small()
+                                .label("Copy password")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(pw.clone()))
+                                }),
+                        );
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        card.child(actions)
+    }
+
+    fn render_settings(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let download_dir = self.settings.effective_download_dir();
+
+        let section = |title: &'static str, desc: &'static str| {
+            v_flex()
+                .gap_1()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().text_sm().text_color(theme.muted_foreground).child(desc))
+        };
+
+        let mut trusted = v_flex().gap_2();
+        if self.settings.trusted_devices.is_empty() {
+            trusted = trusted.child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("None yet. Tick “Always accept” on an incoming request to add one."),
+            );
+        }
+        for (i, name) in self.settings.trusted_devices.iter().enumerate() {
+            let n = name.clone();
+            trusted = trusted.child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(name.clone()))
+                    .child(
+                        Button::new(SharedString::from(format!("untrust-{i}")))
+                            .ghost()
+                            .small()
+                            .label("Remove")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.trusted_devices.retain(|x| x != &n);
+                                this.settings.save();
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        v_flex()
+            .p_4()
+            .gap_6()
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(section(
+                        "Device name",
+                        "How this PC appears on phones. Applied when you press Done (restarts sharing).",
+                    ))
+                    .child(Input::new(&self.name_input)),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(section("Save received files to", ""))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().text_sm().truncate().child(download_dir.display().to_string()))
+                            .child(
+                                Button::new("pick-dir")
+                                    .small()
+                                    .label("Change…")
+                                    .on_click(cx.listener(|this, _, _, cx| this.pick_download_dir(cx))),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(section(
+                        "Trusted devices",
+                        "Transfers up to 1 GB from these devices are accepted without asking. Matching is by device name, which anyone can copy, so larger transfers still ask.",
+                    ))
+                    .child(trusted),
+            )
+            .child(self.render_connectivity(cx))
+            .child(
+                h_flex().child(
+                    Button::new("open-logs")
+                        .small()
+                        .label("Open log folder")
+                        .on_click(|_, _, cx| {
+                            if let Some(dir) = crate::log_dir() {
+                                let _ = std::fs::create_dir_all(&dir);
+                                cx.open_with_system(&dir);
+                            }
+                        }),
+                ),
+            )
+            .child(
+                v_flex().gap_1().child(section(
+                    "About",
+                    "Sending over Bluetooth or without a shared Wi-Fi network uses NetworkManager to join or host a temporary hotspot; your PC's Wi-Fi may briefly disconnect.",
+                )),
+            )
+    }
+}
+
+impl QuickShareApp {
+    fn render_connectivity(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let bt = match &self.bluetooth {
+            None => "Checking…".to_string(),
+            Some(BluetoothState::On) => "On: phones can find this PC without a shared network".into(),
+            Some(BluetoothState::Off) => "Off: same-network transfers only".into(),
+            Some(BluetoothState::NoAdapter) => "No Bluetooth adapter found".into(),
+            Some(BluetoothState::Unavailable(e)) => format!("Unavailable ({e})"),
+        };
+        let port = if self.lan_port == 0 {
+            "not listening".to_string()
+        } else if self.lan_port == firewall::LAN_TCP_PORT as u32 {
+            format!("TCP {}", self.lan_port)
+        } else {
+            format!(
+                "TCP {} (port {} was busy, so firewall rules won't match)",
+                self.lan_port,
+                firewall::LAN_TCP_PORT
+            )
+        };
+        let row = |k: &'static str, v: String| {
+            h_flex()
+                .gap_2()
+                .text_sm()
+                .child(div().w(px(110.)).text_color(theme.muted_foreground).child(k))
+                .child(div().flex_1().child(v))
+        };
+
+        v_flex()
+            .gap_2()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Connectivity"))
+            .child(row("Bluetooth", bt))
+            .child(row("Listening on", port))
+            .child(row(
+                "Firewall",
+                match self.firewall {
+                    Firewall::None => "none detected".into(),
+                    fw if self.settings.firewall_rule_added => format!("{} (rule added)", fw.name()),
+                    fw => format!("{} (Quick Share ports may be blocked)", fw.name()),
+                },
+            ))
+            .when(self.firewall != Firewall::None, |d| {
+                d.child(
+                    h_flex().child(
+                        Button::new("fw-allow-settings")
+                            .small()
+                            .label(format!(
+                                "Allow ports {} and {}",
+                                firewall::LAN_TCP_PORT,
+                                firewall::HOTSPOT_TCP_PORT
+                            ))
+                            .loading(self.firewall_busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.allow_firewall(cx);
+                                cx.notify();
+                            })),
+                    ),
+                )
+            })
+            .when_some(self.firewall_msg.clone(), |d, m| {
+                d.child(div().text_xs().text_color(theme.muted_foreground).child(m))
+            })
+    }
+}

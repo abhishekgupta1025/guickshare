@@ -1,0 +1,82 @@
+//! Persistent user settings, stored as JSON in the XDG config directory.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Name shown to phones. `None` means "use the hostname".
+    pub device_name: Option<String>,
+    /// Where received files go. `None` means `~/Downloads`.
+    pub download_dir: Option<PathBuf>,
+    /// Whether this PC is visible to nearby devices.
+    pub visible: bool,
+    /// Device names whose incoming transfers are accepted without asking.
+    /// Quick Share exposes no stable device identity, so the name is all we have.
+    pub trusted_devices: Vec<String>,
+    /// Set once the user has added the firewall rule from the app, so the
+    /// banner stops nagging. (Reading ufw's rules needs root, so we can't check.)
+    pub firewall_rule_added: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            device_name: None,
+            download_dir: None,
+            visible: true,
+            trusted_devices: Vec::new(),
+            firewall_rule_added: false,
+        }
+    }
+}
+
+impl Settings {
+    fn path() -> Option<PathBuf> {
+        dirs::config_dir().map(|d| d.join("guickshare").join("settings.json"))
+    }
+
+    pub fn load() -> Self {
+        let Some(path) = Self::path() else {
+            return Self::default();
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
+                tracing::warn!("Ignoring unreadable settings at {}: {e}", path.display());
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self) {
+        let Some(path) = Self::path() else { return };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        match serde_json::to_string_pretty(self) {
+            Ok(s) => {
+                // Write-then-rename so a crash never leaves a truncated file.
+                let tmp = path.with_extension("json.tmp");
+                if std::fs::write(&tmp, s).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+                    tracing::warn!("Couldn't save settings to {}", path.display());
+                }
+            }
+            Err(e) => tracing::warn!("Couldn't serialize settings: {e}"),
+        }
+    }
+
+    pub fn effective_download_dir(&self) -> PathBuf {
+        self.download_dir
+            .clone()
+            .or_else(dirs::download_dir)
+            .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    pub fn is_trusted(&self, name: &str) -> bool {
+        self.trusted_devices.iter().any(|n| n == name)
+    }
+}

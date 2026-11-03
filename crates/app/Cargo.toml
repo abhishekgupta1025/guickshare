@@ -1,0 +1,23 @@
+[package]
+name = "guickshare"
+version = "0.1.0"
+description = "Quick Share for Linux: Bluetooth LE, Wi-Fi LAN and Wi-Fi Direct, with a GPUI frontend"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "guickshare"
+path = "src/main.rs"
+
+[dependencies]
+rqs_lib = { path = "../engine" }
+gpui-kit = "=0.9.0"
+tokio = { version = "1.45", features = ["rt-multi-thread", "sync", "macros", "time"] }
+async-channel = "2.3"
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+dirs = "6.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=GuickShare
+GenericName=Nearby file sharing
+Comment=Quick Share-compatible file sharing with Android phones over Wi-Fi or Bluetooth
+Exec=guickshare
+Icon=folder-remote
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=quickshare;nearby;share;android;airdrop;guickshare;
+StartupWMClass=guickshare
