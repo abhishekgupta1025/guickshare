@@ -280,6 +280,8 @@ async fn scan_all(adapter: &Adapter, window: Duration) -> Result<Vec<BleTarget>,
             _ = tokio::time::sleep_until(deadline) => break,
             ev = events.next() => match ev { Some(e) => e, None => break },
         };
+        // `discover_devices_with_changes` re-emits DeviceAdded whenever a known
+        // device's properties (e.g. its service data) change.
         let AdapterEvent::DeviceAdded(addr) = ev else {
             continue;
         };
@@ -290,9 +292,17 @@ async fn scan_all(adapter: &Adapter, window: Duration) -> Result<Vec<BleTarget>,
             continue;
         };
         let Some(bytes) = sd.get(&uuid) else { continue };
+        trace!("{INNER_NAME}: 0xFEF3 from {addr}: {}", hex::encode(bytes));
         let Some(advert) = decode_receiver_advert(bytes) else {
+            debug!("{INNER_NAME}: undecodable 0xFEF3 advert from {addr}: {}", hex::encode(bytes));
             continue;
         };
+        debug!(
+            "{INNER_NAME}: receiver advert from {addr}: visible={} name={:?} psm={:?} type={:?}",
+            advert.visible, advert.name, advert.psm, advert.device_type.clone() as u8
+        );
+        // Hidden adverts are contacts-only phones (often strangers' nearby);
+        // they would refuse us anyway, and listing them leaks their presence.
         if !advert.visible {
             continue;
         }

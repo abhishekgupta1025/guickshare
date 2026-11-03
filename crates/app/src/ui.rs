@@ -470,6 +470,11 @@ impl QuickShareApp {
         .detach();
     }
 
+    fn firewall_rules_current(&self) -> bool {
+        self.settings.firewall_rule_added
+            && self.settings.firewall_rules_version >= firewall::RULES_VERSION
+    }
+
     fn enable_bluetooth(&mut self) {
         self.bluetooth_busy = true;
         self.status = EngineStatus::Starting;
@@ -489,8 +494,9 @@ impl QuickShareApp {
                 match result {
                     Ok(()) => {
                         this.settings.firewall_rule_added = true;
+                        this.settings.firewall_rules_version = firewall::RULES_VERSION;
                         this.settings.save();
-                        this.firewall_msg = Some("Firewall rule added.".into());
+                        this.firewall_msg = Some("Firewall rules added.".into());
                     }
                     Err(e) => this.firewall_msg = Some(e),
                 }
@@ -746,7 +752,7 @@ impl QuickShareApp {
             );
         }
 
-        if self.firewall != Firewall::None && !self.settings.firewall_rule_added {
+        if self.firewall != Firewall::None && !self.firewall_rules_current() {
             body = body.child(
                 v_flex()
                     .p_3()
@@ -778,6 +784,7 @@ impl QuickShareApp {
                                     .label("Dismiss")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.settings.firewall_rule_added = true;
+                                        this.settings.firewall_rules_version = firewall::RULES_VERSION;
                                         this.settings.save();
                                         cx.notify();
                                     })),
@@ -1377,7 +1384,7 @@ impl QuickShareApp {
                 "Firewall",
                 match self.firewall {
                     Firewall::None => "none detected".into(),
-                    fw if self.settings.firewall_rule_added => format!("{} (rule added)", fw.name()),
+                    fw if self.firewall_rules_current() => format!("{} (rule added)", fw.name()),
                     fw => format!("{} (Quick Share ports may be blocked)", fw.name()),
                 },
             ))

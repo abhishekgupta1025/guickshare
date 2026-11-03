@@ -47,15 +47,25 @@ pub fn detect() -> Firewall {
     }
 }
 
-/// Adds permanent rules for both ports. Blocks until the user answers the
+/// Bump when the rule set changes, so users who added an older set get
+/// prompted again.
+pub const RULES_VERSION: u32 = 2;
+
+/// Adds permanent rules for both ports (and, on ufw, hotspot DHCP). Blocks until the user answers the
 /// polkit prompt, so call it off the UI thread.
 pub fn allow_ports(fw: Firewall) -> Result<(), String> {
     let lan = LAN_TCP_PORT.to_string();
     let hot = HOTSPOT_TCP_PORT.to_string();
     let script = match fw {
+        // ufw's default deny also drops DHCP requests to the hotspot's
+        // dnsmasq, so a phone joins the network but never gets an address
+        // (observed: AP-STA-CONNECTED, then no DHCPDISCOVER, then a drop).
+        // dnsmasq only runs while a hotspot is up, so opening 67/udp exposes
+        // nothing otherwise.
         Firewall::Ufw => format!(
-            "ufw allow proto tcp to any port {lan} comment 'Quick Share (LAN)' && \
-             ufw allow proto tcp to any port {hot} comment 'Quick Share (hotspot)'"
+            "ufw allow proto tcp to any port {lan} comment 'GuickShare (LAN)' && \
+             ufw allow proto tcp to any port {hot} comment 'GuickShare (hotspot)' && \
+             ufw allow proto udp to any port 67 comment 'GuickShare (hotspot DHCP)'"
         ),
         // The hotspot interface lands in NetworkManager's `nm-shared` zone.
         Firewall::Firewalld => format!(

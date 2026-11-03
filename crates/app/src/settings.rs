@@ -30,6 +30,8 @@ pub struct Settings {
     /// Set once the user has added the firewall rule from the app, so the
     /// banner stops nagging. (Reading ufw's rules needs root, so we can't check.)
     pub firewall_rule_added: bool,
+    /// Which rule set was added (see `firewall::RULES_VERSION`).
+    pub firewall_rules_version: u32,
 }
 
 impl Default for Settings {
@@ -41,6 +43,7 @@ impl Default for Settings {
             visible: true,
             trusted_devices: Vec::new(),
             firewall_rule_added: false,
+            firewall_rules_version: 0,
         }
     }
 }
