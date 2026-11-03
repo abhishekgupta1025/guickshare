@@ -55,6 +55,38 @@ Needs: Rust 1.88+, BlueZ 5, NetworkManager (`nmcli`), Vulkan-capable GPU
 drivers, and the usual X11/Wayland dev libraries (xkbcommon, wayland,
 fontconfig, freetype).
 
+## Interop status
+
+Tested against a Samsung Galaxy S22 Ultra (Android 16, Quick Share 13.8.53)
+on CachyOS / COSMIC, with checksummed 20 MB and 300 MB files:
+
+| Scenario | Status |
+|---|---|
+| Phone -> PC, shared Wi-Fi | Works |
+| PC -> phone, shared Wi-Fi | Works (required the nameless-advert fix) |
+| Phone finds PC over Bluetooth only | Works (~1 s) |
+| BLE handshake, PIN, consent; BLE -> Wi-Fi LAN upgrade | Works |
+| Cancel from the phone mid-transfer | Reported as Cancelled; partial file removed |
+| Phone -> PC with no shared network (hotspot upgrade) | Not yet: phone joins, upgrade still fails |
+| PC -> phone over Bluetooth only | Not yet: phone's BLE advert has no L2CAP PSM |
+| Accepting from the tray menu (COSMIC) | Works |
+
+Throughput (release build, phone -> PC over a laptop hotspot that shares
+one radio with the uplink): 6.9 MB/s, against ~11 MB/s raw TCP on the same
+link.
+
+## Engine fixes from interop testing
+
+- Phones whose mDNS advert hides the device name (Samsung / Android 16) were
+  silently ignored, so they could never be sent to.
+- `BANDWIDTH_UPGRADE_RETRY` frames were unhandled; a 300 MB transfer stalled
+  for 4+ minutes. Now parsed and answered.
+- A peer's cancel (`PAYLOAD_CANCELED`) was reported as "connection lost".
+- Progress updates could crowd control messages (e.g. Accept) out of a
+  50-slot broadcast bus, where tokio silently dropped them.
+- Incomplete received files were left behind on cancel or failure.
+- ufw dropped DHCP for the hosted hotspot (phone associated, got no address).
+
 ## Known limitations
 
 - Interop has been validated upstream only on Pixel phones and Quick Share for
@@ -62,7 +94,8 @@ fontconfig, freetype).
 - "Everyone" visibility only. Contacts / Your-devices modes need Google-account
   certificates a third-party client can't obtain.
 - Hosting a hotspot briefly takes a single-radio PC off its Wi-Fi network.
-- No system tray or desktop notifications yet.
+- Closing the window quits the app (no background mode yet).
+- COSMIC's notifications show no action buttons; use the tray menu there.
 
 ## AI-assisted development
 
