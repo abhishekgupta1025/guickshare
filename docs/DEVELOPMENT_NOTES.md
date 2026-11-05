@@ -167,6 +167,23 @@ COSMIC, rtw89 Wi-Fi+BT).
    2026-11-05. Only `*.bin` test files go; the phone's `Quick Share/` folder
    also holds the user's own photos and videos.
 
+## External audit (2026-11-06)
+
+`~/Desktop/guickshare_comprehensive_audit_and_improvement_plan.md` was
+checked claim by claim against the code. Fixed (commit "Audit fixes"):
+ghost cards after an mDNS removal (PROT-02), empty-file sends (PROT-03;
+Android refuses 0-byte files anyway, "File Size must be larger than 0", so
+the UI now leaves them out with a notice), incoming connections blocked
+while a send connects (PROT-05), non-UTF-8 file name panic (STAB-01),
+missing download folder (STAB-04), pasted-text cache files (SEC-01), and
+unbounded GATT weave reassembly (PROT-12/SEC-06). Judged wrong or
+overstated: PROT-01 (mDNS does register at startup), DIFF-01 (the held
+Accept window), SEC-02 (ufw's before.rules already allow mDNS), STAB-02
+(the UI does get StartFailed), PROT-10/11 (no observed effect). Not yet
+checked: PROT-04, 06-09, STAB-03/05/06, SEC-04/05, PERF-*, DEP-*.
+Feature gaps worth doing with packaging: CLI file arguments, `%F` and
+MimeType in the .desktop file, a single instance.
+
 ## Testing toolkit
 
 - `cargo run --release -p rqs_lib --example qs_test -- receive|send|discover|blescan`
