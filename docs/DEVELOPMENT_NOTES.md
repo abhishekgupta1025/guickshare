@@ -14,7 +14,8 @@ COSMIC, rtw89 Wi-Fi+BT).
 | PC -> phone, no shared network (BLE GATT, then our hotspot) | 20 MB, 3 of the last 4 runs |
 | Cancel from phone | Cancelled state, partial file deleted |
 | Tray accept on COSMIC, background mode, notifications | works |
-| Phone -> PC, 2 MB, no shared network (guest Wi-Fi), 2026-11-05 | request 0.7 s after connect; 24-35 s tap-to-done (was 69 s) |
+| Phone -> PC, 2 MB, no shared network (guest Wi-Fi), 2026-11-05 | request 0.6-1.0 s after connect; 12-26 s tap-to-done (was 69 s); swap to Wi-Fi 0.1-0.3 s |
+| PC -> phone, 2 MB, no shared network, phone in background, 2026-11-05 | 3/3 OK, 11-14 s incl. handshake (plus 17-52 s to discover the phone) |
 | Phone -> PC, 64 KB, BLE only (`GUICKSHARE_NO_BWU=1`) | 2.4 s, ~27 KB/s over L2CAP |
 
 ## Hard-won protocol facts (from the phone's own logcat)
@@ -57,12 +58,17 @@ COSMIC, rtw89 Wi-Fi+BT).
   harmless as far as measured.
 - The phone holds back the transfer request while a bandwidth-upgrade offer
   is in flight, so offers now go out only after the Introduction arrives.
-- After the switch to our hotspot: when we close the BLE channel first, the
-  phone blocks ~10 s (`Closed BlockingQueueStream`, then `BleSocketImpl
-  failed to send a disconnection packet`) before writing on Wi-Fi. When the
-  phone sends its socket DISCONNECTION first, the transfer continues within
-  ~1 s. Our plaintext DISCONNECTION OfflineFrame on BLE is logged by the
-  phone as "Failed to decode message on channel BLE".
+- **Post-switch 10 s stall (fixed 2026-11-05).** After SAFE_TO_CLOSE the
+  phone closes its BLE input stream, which waits until its BLE read loop
+  exits. That only happens when the loop receives a DISCONNECTION; without
+  one it times out after exactly 10 s (`Closed BlockingQueueStream`). Our
+  socket-level DISCONNECTION was `00 00 00 08 02` with no
+  `disconnection { service_id_hash }` submessage, and the phone (multiplexed
+  BLE sockets, routed per service) dropped it. The phone's own is
+  `00 00 00 08 02 1a 05 0a 03 fc9f5e`; sending exactly that got swap-to-done
+  down to 0.1-0.4 s. Keep the plaintext DISCONNECTION OfflineFrame as well:
+  without it the swap took 2.2 s. Leaving BLE open for the phone to close
+  doesn't help (still 10 s).
 - Upgrade drain: the phone sends LAST_WRITE right after switching, but it
   queues behind payload already handed to BLE (~13 s of backlog at 25 KB/s).
 - Peer cancel = PayloadTransfer CONTROL + PAYLOAD_CANCELED with no chunk.
@@ -79,10 +85,9 @@ COSMIC, rtw89 Wi-Fi+BT).
    root cause is phone-side state, see the protocol facts. Confirm whether
    clean sessions keep the phone out of it (run many back-to-back sends);
    find any other trigger. Workaround: force-stop Play Services.
-2. **~10 s dead time after the switch to our hotspot**: try leaving the BLE
-   channel open until the phone sends its socket DISCONNECTION (keep acking,
-   linger backstop), and dropping our plaintext DISCONNECTION OfflineFrame.
-   A first try on 2026-11-05 hit the read bug below, so it's untested.
+2. **Discovering a background phone when sending takes 17-52 s** (PC ->
+   phone, Fast Init nudge then GATT). The handshake itself is ~1 s. Next:
+   time each discovery stage (nudge, header advert, GATT slot reads).
 3. Fixed 2026-11-05, watch for regressions: frame reads raced in `select!`
    lost half-read frames (`read_exact` isn't cancel-safe), desyncing the
    stream at the Wi-Fi switch. Probably the old "intermittent stall after a
@@ -94,8 +99,9 @@ COSMIC, rtw89 Wi-Fi+BT).
    would skip the doomed offer after restarts.
 5. Withhold the consent response until the hotspot upgrade is done, so the
    phone doesn't queue payload on BLE (would remove the ~13 s drain).
-6. PC -> phone over BLE not retested since the cancel-safety changes in
-   `outbound.rs` / `ble_client.rs`.
+6. The PC -> phone L2CAP client path (`ble_client.rs`) now also sends the
+   socket DISCONNECTION on the swap. The phone chose GATT in every PC ->
+   phone run so far, so that path is untested.
 7. PC Bluetooth adapter jams after many rapid start/stop cycles (BlueZ stuck
    "Discovering", kernel `Opcode 0x2039 failed`, adverts fail to register);
    `btmgmt power off/on` fixes it. Seen again 2026-11-05 after ~15 app
@@ -130,3 +136,8 @@ COSMIC, rtw89 Wi-Fi+BT).
   local command: hosting takes wlan0 off the normal network.
 - `btmon -w file`, then `btmon -r file -t`: L2CAP SDUs show PACKET_ACK
   values, connection parameters and credits.
+- Helper scripts (outside the repo): `~/.tools/qs-phone-send.sh <media id>`
+  (phone -> PC over adb), `~/.tools/qs-run-variant.sh "<ENV=..>" <id>`
+  (restart the app with env, run and print a summary line),
+  `~/.tools/qs-pc-send.sh <file> --ble` (PC -> phone with qs_test, taps
+  Accept on the phone).
