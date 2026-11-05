@@ -110,11 +110,25 @@ COSMIC, rtw89 Wi-Fi+BT).
    stream at the Wi-Fi switch. Probably the old "intermittent stall after a
    channel switch". All BLE/session frame reads now use the cancel-safe
    `utils::read_raw_frame`.
-4. Done 2026-11-06: a failed WIFI_LAN offer is remembered per /24 for an
-   hour **on disk** (`~/.local/state/guickshare/lan-failures`), so the
-   doomed ~9 s offer on client-isolating networks is skipped after restarts.
-   Caveat: another network with the same /24 within the hour also skips
-   LAN and uses the hotspot.
+4. Done 2026-11-06: networks that block phone-to-PC connections are
+   remembered on disk (`~/.local/state/guickshare/lan-failures`, see
+   `hdl/route.rs`). To avoid false positives, a failed same-network
+   upgrade counts only if the phone said it was on this PC's subnet (a
+   phone briefly off Wi-Fi proves nothing), at most once per transfer;
+   the shared Wi-Fi is skipped after 2 such failures within 30 minutes,
+   and any same-network success clears it. Tested: guest Wi-Fi gives 1/2,
+   2/2, then skipped; phone Wi-Fi off records nothing. Settings lists
+   skipped networks with a Forget button; the transfer card explains it
+   with "Try same Wi-Fi next time".
+   **Connection setting** (Settings > Connection; engine
+   `route::ConnectionPreference`): Automatic (default), Bluetooth only,
+   Same Wi-Fi network (stays on Bluetooth if it can't connect), Direct
+   Wi-Fi. Applies to receiving (which upgrade we offer) and sending (which
+   mediums we advertise). Each transfer carries a `route_note` that the
+   card shows with a Change button. All four tested on the phone
+   (512 KB): Bluetooth only 22 s, no Wi-Fi; same Wi-Fi only tried LAN twice
+   and stayed on BLE (22 s) without a hotspot; Direct went straight to the
+   hotspot (9.7 s). Not yet: a per-transfer override in the send dialog.
 5. Done 2026-11-06: on accept, the Accept response is held until the Wi-Fi
    upgrade settles (sent over Wi-Fi after the switch, or over BLE if no
    further attempt is due within 3 s; 60 s backstop). The phone joins our
@@ -123,8 +137,15 @@ COSMIC, rtw89 Wi-Fi+BT).
    upgrade entirely and go over BLE at once. The session loop also wakes
    for scheduled upgrade attempts now; before, with the phone silent while
    it waited, the hotspot start slipped by ~6.6 s.
-   What's left is the phone joining our hotspot: 6-9 s typically, 0.3-16.6 s
+   What's left is the phone joining our hotspot: 6-9 s typically, 0.3-27.6 s
    seen (its own `outgoing WIFI_HOTSPOT upgrade latency` log line).
+   **Next: try hosting on 5 GHz.** The hotspot is 2.4 GHz (`band bg` in
+   hotspot.rs), the same band as Bluetooth, on a Wi-Fi+BT combo chip
+   (rtw89 8852AE). Slow joins coincide with `rtw89: timed out to flush
+   queues`, and once (2026-11-06) the BLE link dropped with `Instant
+   Passed (0x28)` 11 s after the hotspot came up, failing the transfer.
+   The IN regdomain allows AP on 5150-5250 and 5725-5875 MHz here, without
+   no-IR.
 6. The PC -> phone L2CAP client path (`ble_client.rs`) now also sends the
    socket DISCONNECTION on the swap. The phone chose GATT in every PC ->
    phone run so far, so that path is untested.
