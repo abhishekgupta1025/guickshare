@@ -16,6 +16,8 @@ COSMIC, rtw89 Wi-Fi+BT).
 | Tray accept on COSMIC, background mode, notifications | works |
 | Phone -> PC, 2 MB, no shared network (guest Wi-Fi), 2026-11-05 | request 0.6-1.0 s after connect; 12-26 s tap-to-done (was 69 s); swap to Wi-Fi 0.1-0.3 s |
 | PC -> phone, 2 MB, no shared network, phone in background, 2026-11-05 | 3/3 OK, 11-14 s incl. handshake (plus 17-52 s to discover the phone) |
+| Phone -> PC, 2 MB, no shared network, 2026-11-06 | 10.1-13.6 s tap-to-done (one 23.7 s: phone took 16.6 s to join the hotspot); no BLE drain |
+| Phone -> PC, 64 KB, 2026-11-06 | 3.8 s over BLE, no hotspot |
 | PC -> phone, start to connected, phone idle 60 s, 2026-11-06 | 3.0-4.0 s with 4 nudge instances (was 8.4-15.6 s), 7/7 OK |
 | Phone -> PC, 64 KB, BLE only (`GUICKSHARE_NO_BWU=1`) | 2.4 s, ~27 KB/s over L2CAP |
 
@@ -108,12 +110,21 @@ COSMIC, rtw89 Wi-Fi+BT).
    stream at the Wi-Fi switch. Probably the old "intermittent stall after a
    channel switch". All BLE/session frame reads now use the cancel-safe
    `utils::read_raw_frame`.
-4. ~9 s lost per transfer on client-isolating networks: the first WIFI_LAN
-   offer is doomed and the phone pauses payload until it fails. The failure
-   is remembered per subnet for an hour, in memory only; persisting it
-   would skip the doomed offer after restarts.
-5. Withhold the consent response until the hotspot upgrade is done, so the
-   phone doesn't queue payload on BLE (would remove the ~13 s drain).
+4. Done 2026-11-06: a failed WIFI_LAN offer is remembered per /24 for an
+   hour **on disk** (`~/.local/state/guickshare/lan-failures`), so the
+   doomed ~9 s offer on client-isolating networks is skipped after restarts.
+   Caveat: another network with the same /24 within the hour also skips
+   LAN and uses the hotspot.
+5. Done 2026-11-06: on accept, the Accept response is held until the Wi-Fi
+   upgrade settles (sent over Wi-Fi after the switch, or over BLE if no
+   further attempt is due within 3 s; 60 s backstop). The phone joins our
+   hotspot without it, so the payload never touches BLE: the drain went
+   from ~13 s to ~0.05 s. Payloads up to 256 KB (and text) skip the
+   upgrade entirely and go over BLE at once. The session loop also wakes
+   for scheduled upgrade attempts now; before, with the phone silent while
+   it waited, the hotspot start slipped by ~6.6 s.
+   What's left is the phone joining our hotspot: 6-9 s typically, 0.3-16.6 s
+   seen (its own `outgoing WIFI_HOTSPOT upgrade latency` log line).
 6. The PC -> phone L2CAP client path (`ble_client.rs`) now also sends the
    socket DISCONNECTION on the swap. The phone chose GATT in every PC ->
    phone run so far, so that path is untested.
