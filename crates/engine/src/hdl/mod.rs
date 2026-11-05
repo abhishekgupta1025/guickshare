@@ -129,8 +129,16 @@ pub(crate) const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// socket, so our writes stall. So the bridges close the prior channel
 /// *gracefully*: a socket-level DISCONNECTION control frame, a short grace,
 /// then hang up. These are its bytes after the 3-byte control "hash" 00 00 00:
-/// SocketControlFrame { type: DISCONNECTION }.
-pub(crate) const SOCKET_DISCONNECTION: [u8; 5] = [0, 0, 0, 0x08, 0x02];
+/// SocketControlFrame { type: DISCONNECTION, disconnection { service_id_hash } }.
+///
+/// The service hash is required. The phone multiplexes virtual sockets per
+/// service over one BLE link and silently drops a DISCONNECTION that doesn't
+/// name one. It then waits out the 10 s timeout above. Byte-for-byte the
+/// frame the phone itself sends (btmon, S22 Ultra, 2026-11-05):
+/// `08 02` type=DISCONNECTION, `1a 05` disconnection submessage,
+/// `0a 03 fc9f5e` service id hash.
+pub(crate) const SOCKET_DISCONNECTION: [u8; 12] =
+    [0, 0, 0, 0x08, 0x02, 0x1a, 0x05, 0x0a, 0x03, 0xfc, 0x9f, 0x5e];
 /// Grace between sending DISCONNECTION and dropping the link.
 pub(crate) const DISCONNECT_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
 /// Backstop if the peer keeps an idle prior channel open.

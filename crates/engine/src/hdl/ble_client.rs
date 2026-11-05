@@ -723,7 +723,20 @@ async fn bridge(mut stream: Stream, local: tokio::io::DuplexStream, mut leftover
             }
             r = local_rd.read(&mut rbuf) => {
                 match r {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        // Moved to Wi-Fi (or ended): close the BLE socket the
+                        // way the phone does, or its reader waits out a 10 s
+                        // timeout before using the new channel (see
+                        // SOCKET_DISCONNECTION).
+                        let msg = crate::hdl::SOCKET_DISCONNECTION;
+                        let mut frame = Vec::with_capacity(4 + msg.len());
+                        frame.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+                        frame.extend_from_slice(&msg);
+                        let _ = stream.write_all(&frame).await;
+                        tokio::time::sleep(crate::hdl::DISCONNECT_GRACE).await;
+                        debug!("{INNER_NAME}: session moved on; sent DISCONNECTION on BLE");
+                        break;
+                    }
                     Ok(n) => {
                         out_buf.extend_from_slice(&rbuf[..n]);
                         // Re-frame each complete [u32 len][entry] the outbound side wrote.

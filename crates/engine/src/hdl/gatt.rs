@@ -564,8 +564,9 @@ async fn weave_session_inner(
             }
             r = weave_rd.read(&mut rbuf), if linger_until.is_none() => {
                 match r {
-                    // Inbound moved to Wi-Fi (or ended): don't hang up on the
-                    // phone mid-switch; let it close the link.
+                    // Inbound moved to Wi-Fi (or ended). Waiting for the phone
+                    // to close doesn't help (measured 2026-11-05): its reader
+                    // only lets go of BLE once it receives a DISCONNECTION.
                     Ok(0) => {
                         // Moved to Wi-Fi: end the weave channel cleanly so the
                         // phone switches its reader at once (see SOCKET_DISCONNECTION).

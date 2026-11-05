@@ -636,4 +636,13 @@ mod tests {
             "0000000f000000080322080a03fc9f5e10dd01"
         );
     }
+
+    #[test]
+    fn socket_disconnection_matches_the_phones_own_bytes() {
+        // The phone's socket DISCONNECTION, from btmon (S22 Ultra, 2026-11-05).
+        assert_eq!(
+            hex::encode(crate::hdl::SOCKET_DISCONNECTION),
+            "00000008021a050a03fc9f5e"
+        );
+    }
 }
