@@ -37,6 +37,11 @@ const SERVICE_DATA: Bytes = Bytes::from_static(&[
 
 const INNER_NAME: &str = "BleAdvertiser";
 
+/// Fast-Init nudge interval, about what Android uses for its own LOW_LATENCY
+/// advertising.
+const NUDGE_MIN_INTERVAL: Duration = Duration::from_millis(100);
+const NUDGE_MAX_INTERVAL: Duration = Duration::from_millis(150);
+
 #[derive(Debug, Clone)]
 pub struct BleAdvertiser {
     adapter: Arc<bluer::Adapter>,
@@ -66,10 +71,25 @@ impl BleAdvertiser {
         let _suppressor = BleScanSuppressor::new();
 
         let service_uuid = Uuid::from_u16(0xFE2C);
-        let handle = self
-            .adapter
-            .advertise(self.get_advertisement(service_uuid, SERVICE_DATA))
-            .await?;
+        // Ask for a fast interval. A phone in the background scans for this
+        // nudge only in SCAN_MODE_AMBIENT_DISCOVERY, a very low duty cycle,
+        // so a 1.28 s beacon (BlueZ's default) can take a while to be caught:
+        // 0.2-7 s typically, 18-50 s at worst (S22 Ultra, 2026-11-06).
+        // Min/MaxInterval are experimental in BlueZ: without `Experimental =
+        // true` in main.conf it accepts them and silently keeps 1.28 s (seen
+        // in btmon). Fall back to the defaults if it refuses outright.
+        let mut fast = self.get_advertisement(service_uuid, SERVICE_DATA);
+        fast.min_interval = Some(NUDGE_MIN_INTERVAL);
+        fast.max_interval = Some(NUDGE_MAX_INTERVAL);
+        let handle = match self.adapter.advertise(fast).await {
+            Ok(h) => h,
+            Err(e) => {
+                debug!("{INNER_NAME}: fast nudge interval refused ({e}); using BlueZ defaults");
+                self.adapter
+                    .advertise(self.get_advertisement(service_uuid, SERVICE_DATA))
+                    .await?
+            }
+        };
         ctk.cancelled().await;
         info!("{INNER_NAME}: tracker cancelled, returning");
         drop(handle);

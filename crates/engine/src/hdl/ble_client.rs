@@ -404,7 +404,14 @@ async fn scan_all(adapter: &Adapter, window: Duration) -> Result<Vec<BleTarget>,
         trace!("{INNER_NAME}: 0xFEF3 from {addr}: {}", hex::encode(bytes));
         let Some(advert) = decode_receiver_advert(bytes) else {
             if let Some(h) = quick_share_header(bytes) {
+                let new = cached_advert(&h.advertisement_hash).is_none();
                 headers.entry(h.advertisement_hash).or_insert((addr, h));
+                // An unread advertisement: read it now rather than at the
+                // end of the window (up to 3 s sooner). Other phones are
+                // picked up by the next round.
+                if new {
+                    break;
+                }
             } else {
                 debug!("{INNER_NAME}: undecodable 0xFEF3 advert from {addr}: {}", hex::encode(bytes));
             }
@@ -436,7 +443,13 @@ async fn scan_all(adapter: &Adapter, window: Duration) -> Result<Vec<BleTarget>,
                     Ok(d) => d.address_type().await.unwrap_or(AddressType::LeRandom),
                     Err(_) => AddressType::LeRandom,
                 };
-                let a = resolve_header(adapter, addr, addr_type, &h, false).await;
+                // Keep the link: a send to this phone usually follows within
+                // seconds and reuses it. Disconnecting here took 2.5 s, and
+                // the send then spent another ~0.9 s reconnecting.
+                let a = resolve_header(adapter, addr, addr_type, &h, true).await;
+                if a.is_some() {
+                    disconnect_if_unused(adapter, addr);
+                }
                 cache_advert(hash, a.clone());
                 a
             }
@@ -474,6 +487,28 @@ impl Drop for BleSendGuard {
 }
 fn send_in_progress() -> bool {
     SENDS_IN_PROGRESS.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+/// How long discovery leaves a GATT link up for a send to reuse.
+const UNUSED_LINK_GRACE: Duration = Duration::from_secs(10);
+
+/// Drops a discovery GATT link later, in the background, unless a send is
+/// using it then. A send holds a [`BleSendGuard`] for its whole session, so
+/// this never cuts a transfer.
+fn disconnect_if_unused(adapter: &Adapter, addr: Address) {
+    let adapter = adapter.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(UNUSED_LINK_GRACE).await;
+        while send_in_progress() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        if let Ok(dev) = adapter.device(addr)
+            && dev.is_connected().await.unwrap_or(false)
+        {
+            debug!("{INNER_NAME}: dropping unused discovery link to {addr}");
+            let _ = dev.disconnect().await;
+        }
+    });
 }
 
 const DISCOVERY_WINDOW: Duration = Duration::from_secs(3);
