@@ -116,9 +116,9 @@ COSMIC, rtw89 Wi-Fi+BT).
    player** (the user's chosen reference for the look and feel of the UI).
    Study its layout, visual style and interactions before reworking the GPUI
    views. Take inspiration only; don't copy its assets or branding.
-13. Housekeeping on the test phone: delete Download/gs-test-20M.bin,
-   big-300M.bin, small-512K.bin, qs-64K.bin, qs-2M.bin and
-   Download/Quick Share/*.bin.
+13. Housekeeping: test files on the phone and PC were deleted on
+   2026-11-05. Only `*.bin` test files go; the phone's `Quick Share/` folder
+   also holds the user's own photos and videos.
 
 ## Testing toolkit
 
@@ -136,6 +136,20 @@ COSMIC, rtw89 Wi-Fi+BT).
   local command: hosting takes wlan0 off the normal network.
 - `btmon -w file`, then `btmon -r file -t`: L2CAP SDUs show PACKET_ACK
   values, connection parameters and credits.
+- Setting up a hands-off session (all of it was undone on 2026-11-05):
+  1. add the phone's name ("Abhishek") to `trusted_devices` in
+     `~/.config/guickshare/settings.json`, with the app stopped;
+  2. keep the phone awake: `adb shell settings put global
+     stay_on_while_plugged_in 7` (normal: 0; screen timeout normally 60000);
+  3. start captures: `sudo -n /usr/bin/btmon -w /tmp/qs-cap/btmon.snoop` and
+     `adb logcat -v threadtime > /tmp/qs-cap/logcat.txt`;
+  4. restart the app with `RUST_LOG="info,rqs_lib=debug,mdns_sd=warn"`.
+  Passwordless sudo is allowed only for that exact btmon command,
+  `btmgmt power off|on` and `systemctl restart bluetooth.service`
+  (`/etc/sudoers.d/guickshare-dev`; delete that file to revoke).
+- Before trusting timings, check the phone isn't in slow mode: the first
+  handshake frames should arrive milliseconds apart, not 2 s apart. If they
+  don't, `adb shell am force-stop com.google.android.gms`.
 - Helper scripts (outside the repo): `~/.tools/qs-phone-send.sh <media id>`
   (phone -> PC over adb), `~/.tools/qs-run-variant.sh "<ENV=..>" <id>`
   (restart the app with env, run and print a summary line),
