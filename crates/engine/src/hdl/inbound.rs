@@ -45,6 +45,9 @@ use crate::{location_nearby_connections, sharing_nearby};
 type HmacSha256 = Hmac<Sha256>;
 
 const SANE_FRAME_LENGTH: i32 = 5 * 1024 * 1024;
+/// Payloads up to this size stay on BLE: accepted at once, no Wi-Fi upgrade.
+/// At ~25 KB/s BLE beats the ~8-10 s hotspot setup.
+const HOLD_ACCEPT_MIN_BYTES: u64 = 256 * 1024;
 const SANITY_DURATION: Duration = Duration::from_micros(10);
 
 #[cfg(test)]
@@ -71,35 +74,108 @@ mod dest_name_tests {
     }
 }
 
-/// Pick the on-disk name for a received file: keep the sender's name, but if its
-/// extension is missing or generic (e.g. a `.tmp` cache file), fix it from the
-/// declared MIME type so e.g. a PDF sent as `cache123.tmp` lands as `cache123.pdf`.
 /// Networks (by this PC's /24) where a Wi-Fi LAN upgrade recently failed.
 /// Guest networks often isolate clients: both devices share a subnet, yet
-/// can't connect. Each futile LAN offer costs 10-15 s, and Android holds back
-/// the transfer request (the file list) while an upgrade is in flight, so a
-/// remembered failure skips straight to the hotspot path (which waits for
-/// consent) and the request shows up at once.
-static LAN_FAILED: std::sync::LazyLock<std::sync::Mutex<HashMap<[u8; 3], std::time::Instant>>> =
-    std::sync::LazyLock::new(Default::default);
+/// can't connect. Each futile LAN offer costs 10-15 s, and the phone pauses
+/// the payload while an upgrade is in flight, so a remembered failure skips
+/// straight to the hotspot path. Kept on disk (`lan-failures` in the state
+/// dir) so it survives app restarts; wall-clock times for that reason.
+static LAN_FAILED: std::sync::LazyLock<std::sync::Mutex<HashMap<[u8; 3], std::time::SystemTime>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(load_lan_failures()));
 const LAN_FAILURE_MEMORY: Duration = Duration::from_secs(3600);
 
 fn network_key() -> Option<[u8; 3]> {
     crate::utils::local_ipv4().map(|ip| [ip[0], ip[1], ip[2]])
 }
 
+/// `$XDG_STATE_HOME/guickshare/lan-failures` (default `~/.local/state/...`),
+/// next to the app's logs.
+fn lan_failures_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state")))?;
+    Some(base.join("guickshare").join("lan-failures"))
+}
+
+/// One `a.b.c <unix seconds>` line per network; anything malformed or
+/// expired is dropped.
+fn parse_lan_failures(text: &str, now: std::time::SystemTime) -> HashMap<[u8; 3], std::time::SystemTime> {
+    let mut map = HashMap::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(net), Some(secs)) = (parts.next(), parts.next()) else { continue };
+        let octets: Vec<u8> = net.split('.').filter_map(|o| o.parse().ok()).collect();
+        let (Ok(key), Ok(secs)) = (<[u8; 3]>::try_from(octets), secs.parse::<u64>()) else { continue };
+        let at = std::time::UNIX_EPOCH + Duration::from_secs(secs);
+        if now.duration_since(at).is_ok_and(|age| age < LAN_FAILURE_MEMORY) {
+            map.insert(key, at);
+        }
+    }
+    map
+}
+
+fn format_lan_failures(map: &HashMap<[u8; 3], std::time::SystemTime>) -> String {
+    let mut out = String::new();
+    for (k, at) in map {
+        if let Ok(d) = at.duration_since(std::time::UNIX_EPOCH) {
+            out.push_str(&format!("{}.{}.{} {}\n", k[0], k[1], k[2], d.as_secs()));
+        }
+    }
+    out
+}
+
+fn load_lan_failures() -> HashMap<[u8; 3], std::time::SystemTime> {
+    lan_failures_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|t| parse_lan_failures(&t, std::time::SystemTime::now()))
+        .unwrap_or_default()
+}
+
+fn save_lan_failures(map: &HashMap<[u8; 3], std::time::SystemTime>) {
+    let Some(path) = lan_failures_path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&path, format_lan_failures(map)) {
+        debug!("couldn't save {}: {e}", path.display());
+    }
+}
+
 fn remember_lan_result(ok: bool) {
     let (Some(key), Ok(mut map)) = (network_key(), LAN_FAILED.lock()) else { return };
-    if ok {
-        map.remove(&key);
+    let changed = if ok {
+        map.remove(&key).is_some()
     } else {
-        map.insert(key, std::time::Instant::now());
+        map.insert(key, std::time::SystemTime::now());
+        true
+    };
+    if changed {
+        save_lan_failures(&map);
     }
 }
 
 fn lan_recently_failed() -> bool {
     let (Some(key), Ok(map)) = (network_key(), LAN_FAILED.lock()) else { return false };
-    map.get(&key).is_some_and(|at| at.elapsed() < LAN_FAILURE_MEMORY)
+    map.get(&key).is_some_and(|at| at.elapsed().is_ok_and(|age| age < LAN_FAILURE_MEMORY))
+}
+
+#[cfg(test)]
+mod lan_failure_tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_and_drops_expired_or_bad_lines() {
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let mut map = HashMap::new();
+        map.insert([10, 145, 85], now - Duration::from_secs(60));
+        let mut text = format_lan_failures(&map);
+        text.push_str("192.168.1 1799990000\n"); // two hours old
+        text.push_str("garbage\n1.2.3.4 5\n");
+        let back = parse_lan_failures(&text, now);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[&[10, 145, 85]], now - Duration::from_secs(60));
+    }
 }
 
 /// Reduce a peer-supplied file name to a single, harmless path component.
@@ -176,6 +252,9 @@ mod sanitize_tests {
     }
 }
 
+/// Pick the on-disk name for a received file: keep the sender's name, but if its
+/// extension is missing or generic (e.g. a `.tmp` cache file), fix it from the
+/// declared MIME type so e.g. a PDF sent as `cache123.tmp` lands as `cache123.pdf`.
 fn dest_file_name(name: &str, mime_type: &str) -> String {
     let name = &sanitize_file_name(name);
     let path = std::path::Path::new(name);
@@ -276,6 +355,13 @@ pub struct InboundRequest<S = TcpStream> {
     /// WaitingForUserConsent until the first data arrives, which over a
     /// failing upgrade may be never, so the state can't be used for this.
     consent_given: bool,
+    /// Set while the user has accepted but our Accept response is held back
+    /// until the Wi-Fi upgrade settles (see `accept_transfer`).
+    accept_held_since: Option<tokio::time::Instant>,
+    /// A bandwidth-upgrade attempt is running (`do_bwu`).
+    in_bwu: bool,
+    /// The session has moved to Wi-Fi.
+    upgraded: bool,
     /// WIFI_LAN offers the peer has rejected in this session.
     lan_failures: u8,
     /// When to re-offer the Wi-Fi upgrade, if scheduled.
@@ -314,6 +400,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             bwu_attempts: 0,
             post_accept_lan_tries: 0,
             consent_given: false,
+            accept_held_since: None,
+            in_bwu: false,
+            upgraded: false,
             lan_failures: 0,
             bwu_retry_at: None,
             remote_ip: None,
@@ -536,8 +625,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
     }
 
     pub async fn handle(&mut self) -> Result<(), anyhow::Error> {
+        // Return when a scheduled upgrade attempt is due, so the session loop
+        // runs it on time. While our Accept is held the phone sends almost
+        // nothing, and waiting for its next frame delayed the hotspot ~6.6 s.
+        let retry_at = self.bwu_retry_at;
         tokio::select! {
             i = self.receiver.recv() => self.handle_control(i).await?,
+            _ = async {
+                match retry_at {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
             // Cancel-safe: losing the race to a control message mid-frame
             // keeps the partial frame for the next call.
             h = tokio::time::timeout(
@@ -1775,6 +1874,42 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             mfi.file = Some(file);
         }
 
+        self.update_state(
+            |e| {
+                e.state = TransferState::ReceivingFiles;
+            },
+            true,
+        )
+        .await;
+
+        // The phone starts the payload as soon as it reads our Accept. If a
+        // Wi-Fi upgrade is still coming, everything it sends before the
+        // switch goes over BLE (~25 KB/s) and must drain before the swap
+        // (~13 s measured). So hold the response until the upgrade settles
+        // (`do_bwu` sends it) and start the upgrade now; the phone joins our
+        // hotspot without it (S22 Ultra, 2026-11-06). Small payloads go now:
+        // BLE finishes them before a hotspot could even be up.
+        let total = self.state.transfer_metadata.as_ref().map_or(0, |m| m.total_bytes);
+        if total > HOLD_ACCEPT_MIN_BYTES && self.upgrade_expected() {
+            info!("Accepted; holding the response until the Wi-Fi upgrade settles");
+            let now = tokio::time::Instant::now();
+            self.accept_held_since = Some(now);
+            if !self.in_bwu && self.bwu_retry_at.is_none_or(|t| t > now) {
+                self.bwu_retry_at = Some(now);
+            }
+            return Ok(());
+        }
+        self.send_accept_response().await
+    }
+
+    /// A Wi-Fi upgrade is still to come for this session.
+    fn upgrade_expected(&self) -> bool {
+        self.bwu_tcp_port.is_some()
+            && !self.upgraded
+            && (self.in_bwu || self.bwu_pending || self.bwu_retry_at.is_some())
+    }
+
+    async fn send_accept_response(&mut self) -> Result<(), anyhow::Error> {
         let frame = sharing_nearby::Frame {
             version: Some(sharing_nearby::frame::Version::V1.into()),
             v1: Some(sharing_nearby::V1Frame {
@@ -1785,18 +1920,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                 ..Default::default()
             }),
         };
-
-        self.send_encrypted_frame(&frame).await?;
-
-        self.update_state(
-            |e| {
-                e.state = TransferState::ReceivingFiles;
-            },
-            true,
-        )
-        .await;
-
-        Ok(())
+        self.send_encrypted_frame(&frame).await
     }
 
     async fn reject_transfer(
@@ -2208,8 +2332,49 @@ impl InboundRequest<crate::hdl::MigratableStream> {
     /// drain the BLE channel, then swap the socket to TCP so the (large) payload
     /// streams over Wi-Fi with the same keys/sequence numbers. On failure the
     /// session stays on BLE — never worse than BLE-only.
+    /// Runs one bandwidth-upgrade attempt, then sends a held Accept (see
+    /// `accept_transfer`) once the upgrade has settled: after a successful
+    /// switch (over Wi-Fi), or when no further attempt is due within a few
+    /// seconds, or after `ACCEPT_HOLD_LIMIT` regardless.
     pub async fn do_bwu(&mut self) -> Result<(), anyhow::Error> {
+        const ACCEPT_HOLD_LIMIT: Duration = Duration::from_secs(60);
+        self.in_bwu = true;
+        let result = self.do_bwu_attempt().await;
+        self.in_bwu = false;
+        if let Some(since) = self.accept_held_since {
+            let now = tokio::time::Instant::now();
+            let another_soon = self
+                .bwu_retry_at
+                .is_some_and(|t| t <= now + Duration::from_secs(3));
+            let overdue = now.duration_since(since) >= ACCEPT_HOLD_LIMIT;
+            if self.upgraded || !another_soon || overdue {
+                self.accept_held_since = None;
+                info!(
+                    "Sending the held Accept ({}, held {:.1}s)",
+                    if self.upgraded { "over Wi-Fi" } else { "over BLE: no upgrade" },
+                    now.duration_since(since).as_secs_f32()
+                );
+                if let Err(e) = self.send_accept_response().await
+                    && result.is_ok()
+                {
+                    return Err(e);
+                }
+            }
+        }
+        result
+    }
+
+    async fn do_bwu_attempt(&mut self) -> Result<(), anyhow::Error> {
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
+
+        // Small payloads (and text) finish over BLE before an upgrade could
+        // help; a hotspot for them only knocks this PC off its Wi-Fi.
+        let total = self.state.transfer_metadata.as_ref().map_or(0, |m| m.total_bytes);
+        if total <= HOLD_ACCEPT_MIN_BYTES {
+            debug!("BWU: {total}-byte payload; staying on BLE");
+            self.bwu_retry_at = None;
+            return Ok(());
+        }
 
         if matches!(self.socket, crate::hdl::MigratableStream::Tcp(_)) {
             return Ok(());
@@ -2347,6 +2512,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
             self.rx_pending.clear();
         }
         self.socket = crate::hdl::MigratableStream::Tcp(tcp);
+        self.upgraded = true;
         info!("BWU: upgraded to Wi-Fi-LAN; payload continues over TCP");
         remember_lan_result(true);
         self.state.medium = Some(crate::hdl::info::TransferMedium::WifiLan);
@@ -2494,6 +2660,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
             self.rx_pending.clear();
         }
         self.socket = crate::hdl::MigratableStream::Tcp(tcp);
+        self.upgraded = true;
         info!("BWU: upgraded to our hosted hotspot; payload continues over TCP");
         self.state.medium = Some(crate::hdl::info::TransferMedium::HostedHotspot);
         // Announce ourselves on the new channel (both sides restart keep-alives
