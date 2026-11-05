@@ -1,7 +1,8 @@
 # GuickShare development notes
 
-Status and findings as of 2026-11-04 (testing against a Samsung Galaxy S22
-Ultra, Android 16, Quick Share 13.8.53, on CachyOS / COSMIC, rtw89 Wi-Fi+BT).
+Status and findings as of 2026-11-05 (testing against a Samsung Galaxy S22
+Ultra, Android 16, Quick Share 13.8.53, Play Services 26.43.30, on CachyOS /
+COSMIC, rtw89 Wi-Fi+BT).
 
 ## What works (verified with checksums)
 
@@ -13,6 +14,8 @@ Ultra, Android 16, Quick Share 13.8.53, on CachyOS / COSMIC, rtw89 Wi-Fi+BT).
 | PC -> phone, no shared network (BLE GATT, then our hotspot) | 20 MB, 3 of the last 4 runs |
 | Cancel from phone | Cancelled state, partial file deleted |
 | Tray accept on COSMIC, background mode, notifications | works |
+| Phone -> PC, 2 MB, no shared network (guest Wi-Fi), 2026-11-05 | request 0.7 s after connect; 24-35 s tap-to-done (was 69 s) |
+| Phone -> PC, 64 KB, BLE only (`GUICKSHARE_NO_BWU=1`) | 2.4 s, ~27 KB/s over L2CAP |
 
 ## Hard-won protocol facts (from the phone's own logcat)
 
@@ -35,6 +38,33 @@ Ultra, Android 16, Quick Share 13.8.53, on CachyOS / COSMIC, rtw89 Wi-Fi+BT).
   and holds back the transfer request (file list) for ~20-25 s after connect
   regardless of our offers (cause not yet found).
 - BANDWIDTH_UPGRADE_RETRY (frame 12) is sent by Android; handle it.
+- **Phone "slow mode" (the old 1.4 KB/s and 20-25 s request delay).** Play
+  Services can get into a state where every message the phone *sends* on
+  the BLE socket takes exactly 2 s (logcat: `wrote ConnectionRequestFrame`,
+  `wrote UKEY2 Message 1` 2 s apart). The handshake is ~12 messages, so the
+  request appears ~24 s late. It survives a phone Bluetooth restart and our
+  app/build changes; `adb shell am force-stop com.google.android.gms` clears
+  it at once. On 2026-11-05 it began right after a session that died with a
+  garbled frame ("implausible frame length"), which a cancel-unsafe read
+  caused (fixed, see below). Not yet proven to be the only trigger.
+- BLE link itself is fine: the phone sets 7.5-15 ms intervals, latency 0,
+  251-byte data length; L2CAP credits are plentiful. Not the bottleneck.
+- PACKET_ACK value: the phone acks the whole message after the socket's u32
+  prefix, i.e. `[3-byte hash][u32 len][OfflineFrame]` (btmon: our 124-byte
+  message -> ack 124). We now match it byte for byte (unit test).
+- `MultiplexBleSocketImpl ... received an unexpected intro packet as a client
+  socket` is logged for our INTRODUCTION in fast and slow sessions alike;
+  harmless as far as measured.
+- The phone holds back the transfer request while a bandwidth-upgrade offer
+  is in flight, so offers now go out only after the Introduction arrives.
+- After the switch to our hotspot: when we close the BLE channel first, the
+  phone blocks ~10 s (`Closed BlockingQueueStream`, then `BleSocketImpl
+  failed to send a disconnection packet`) before writing on Wi-Fi. When the
+  phone sends its socket DISCONNECTION first, the transfer continues within
+  ~1 s. Our plaintext DISCONNECTION OfflineFrame on BLE is logged by the
+  phone as "Failed to decode message on channel BLE".
+- Upgrade drain: the phone sends LAST_WRITE right after switching, but it
+  queues behind payload already handed to BLE (~13 s of backlog at 25 KB/s).
 - Peer cancel = PayloadTransfer CONTROL + PAYLOAD_CANCELED with no chunk.
 - COSMIC's notification server advertises "actions" but shows no buttons
   and delivers no clicks; tray menu is the answer path there.
@@ -45,30 +75,44 @@ Ultra, Android 16, Quick Share 13.8.53, on CachyOS / COSMIC, rtw89 Wi-Fi+BT).
 
 ## Open problems / next steps
 
-1. **BLE L2CAP throughput ~1.4 KB/s**: one 4 KB chunk every ~2.6 s even
-   with no upgrades (`GUICKSHARE_NO_BWU=1`). Not our acks (fixed format,
-   no change). Suspect the phone's LE connection parameters (interval /
-   latency). Next: `sudo btmon` during a transfer to read the connection
-   interval; try requesting a connection parameter update from our side.
-2. **Transfer request appears ~20-25 s after the phone connects** over BLE,
-   even with no upgrade offers. Capture phone logcat around Introduction.
-3. Intermittent stall right after a channel switch: now contained (45 s
-   limit + idle watchdog), root cause not proven.
-4. PC Bluetooth adapter jams after many rapid start/stop cycles (BlueZ stuck
-   "Discovering", kernel `Opcode 0x2039 failed`); power-cycling fixes it.
-   Watch in normal use.
-5. Speed: LAN 6.9 MB/s vs ~11 MB/s raw; profile crypto and write path.
-6. Hotspot while staying online: use hostapd on a virtual AP interface like
+1. **Phone slow mode** (was "BLE 1.4 KB/s" and "request after 20-25 s"):
+   root cause is phone-side state, see the protocol facts. Confirm whether
+   clean sessions keep the phone out of it (run many back-to-back sends);
+   find any other trigger. Workaround: force-stop Play Services.
+2. **~10 s dead time after the switch to our hotspot**: try leaving the BLE
+   channel open until the phone sends its socket DISCONNECTION (keep acking,
+   linger backstop), and dropping our plaintext DISCONNECTION OfflineFrame.
+   A first try on 2026-11-05 hit the read bug below, so it's untested.
+3. Fixed 2026-11-05, watch for regressions: frame reads raced in `select!`
+   lost half-read frames (`read_exact` isn't cancel-safe), desyncing the
+   stream at the Wi-Fi switch. Probably the old "intermittent stall after a
+   channel switch". All BLE/session frame reads now use the cancel-safe
+   `utils::read_raw_frame`.
+4. ~9 s lost per transfer on client-isolating networks: the first WIFI_LAN
+   offer is doomed and the phone pauses payload until it fails. The failure
+   is remembered per subnet for an hour, in memory only; persisting it
+   would skip the doomed offer after restarts.
+5. Withhold the consent response until the hotspot upgrade is done, so the
+   phone doesn't queue payload on BLE (would remove the ~13 s drain).
+6. PC -> phone over BLE not retested since the cancel-safety changes in
+   `outbound.rs` / `ble_client.rs`.
+7. PC Bluetooth adapter jams after many rapid start/stop cycles (BlueZ stuck
+   "Discovering", kernel `Opcode 0x2039 failed`, adverts fail to register);
+   `btmgmt power off/on` fixes it. Seen again 2026-11-05 after ~15 app
+   restarts in an hour. Watch in normal use.
+8. Speed: LAN 6.9 MB/s vs ~11 MB/s raw; profile crypto and write path.
+9. Hotspot while staying online: use hostapd on a virtual AP interface like
    the user's `qs-hotspot` script instead of NetworkManager on wlan0.
-7. Private security reports (path traversal) to RQuickShare, Packet,
+10. Private security reports (path traversal) to RQuickShare, Packet,
    open-quickshare, before making this repo public.
-8. Packaging: AUR PKGBUILD, app icon, autostart; GitHub Actions CI.
-9. **Frontend redesign: take design inspiration from the Sonora music
+11. Packaging: AUR PKGBUILD, app icon, autostart; GitHub Actions CI.
+12. **Frontend redesign: take design inspiration from the Sonora music
    player** (the user's chosen reference for the look and feel of the UI).
    Study its layout, visual style and interactions before reworking the GPUI
    views. Take inspiration only; don't copy its assets or branding.
-10. Housekeeping on the test phone: delete Download/gs-test-20M.bin,
-   big-300M.bin, small-512K.bin and Download/Quick Share/*.bin.
+13. Housekeeping on the test phone: delete Download/gs-test-20M.bin,
+   big-300M.bin, small-512K.bin, qs-64K.bin, qs-2M.bin and
+   Download/Quick Share/*.bin.
 
 ## Testing toolkit
 
@@ -78,3 +122,11 @@ Ultra, Android 16, Quick Share 13.8.53, on CachyOS / COSMIC, rtw89 Wi-Fi+BT).
 - Logs: `~/.local/state/guickshare/`.
 - Phone: `adb logcat` tags `NearbySharing`, `NearbyConnections`,
   `NearbyMediums`; the Samsung app is `com.samsung.android.app.sharelive`.
+- Hands-off phone -> PC runs: open the share sheet with
+  `am start -a android.intent.action.SEND --eu android.intent.extra.STREAM
+  content://media/external/file/<id> -n com.samsung.android.app.sharelive/.presentation.main.MainActivity`,
+  then tap the PC's tile (bounds from `uiautomator dump`). Add the phone's
+  name to `trusted_devices` for auto-accept. Run hotspot tests inside one
+  local command: hosting takes wlan0 off the normal network.
+- `btmon -w file`, then `btmon -r file -t`: L2CAP SDUs show PACKET_ACK
+  values, connection parameters and credits.
