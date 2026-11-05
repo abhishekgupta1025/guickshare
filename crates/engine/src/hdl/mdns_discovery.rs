@@ -118,8 +118,12 @@ impl MDnsDiscovery {
                                     if let Some(id) = should_remove {
                                         info!("ServiceRemoved: Remove a previous service: {}", fullname);
                                         cache.remove(&fullname);
+                                        // present: Some(false) is what removes it
+                                        // from the UI; without it the card stayed
+                                        // as a nameless ghost.
                                         let _ = self.sender.send(EndpointInfo {
                                             id,
+                                            present: Some(false),
                                             ..Default::default()
                                         });
                                     }

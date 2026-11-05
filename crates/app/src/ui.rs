@@ -109,6 +109,8 @@ pub struct QuickShareApp {
     /// Nearby stack. Cleared on the transfer's first event or its failure.
     connecting_id: Option<String>,
     nearby_hint: bool,
+    /// Names of empty files left out of the last add (phones refuse them).
+    skipped_empty: Vec<String>,
     bluetooth: Option<BluetoothState>,
     bluetooth_busy: bool,
     lan_port: u32,
@@ -228,6 +230,7 @@ impl QuickShareApp {
             outgoing: Vec::new(),
             connecting_id: None,
             nearby_hint: false,
+            skipped_empty: Vec::new(),
             bluetooth: None,
             bluetooth_busy: false,
             lan_port: 0,
@@ -507,10 +510,20 @@ impl QuickShareApp {
 
     fn add_outgoing(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         let was_empty = self.outgoing.is_empty();
+        self.skipped_empty.clear();
         for p in paths {
-            if p.is_file() && !self.outgoing.contains(&p) {
-                self.outgoing.push(p);
+            if !p.is_file() || self.outgoing.contains(&p) {
+                continue;
             }
+            // Android rejects a 0-byte attachment outright ("File Size must
+            // be larger than 0") and drops the whole transfer.
+            if std::fs::metadata(&p).is_ok_and(|m| m.len() == 0) {
+                self.skipped_empty.push(
+                    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                );
+                continue;
+            }
+            self.outgoing.push(p);
         }
         if was_empty && !self.outgoing.is_empty() {
             self.engine.send(Command::StartDiscovery);
@@ -823,16 +836,49 @@ pub fn hostname() -> String {
         .unwrap_or_else(|| "Linux PC".into())
 }
 
+/// Writes pasted text to a private file to send. Readable only by this user,
+/// never overwrites an earlier paste, and files older than a day are removed
+/// on the way in (the transfer has long finished by then).
 fn write_text_payload(text: &str) -> Option<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = dirs::cache_dir()?.join("guickshare").join("outgoing");
-    std::fs::create_dir_all(&dir).ok()?;
-    let stamp = std::time::SystemTime::now()
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).ok()?;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > std::time::Duration::from_secs(24 * 3600));
+            if old {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let now = unix_secs();
+    for n in 0..100 {
+        let name = if n == 0 { format!("Shared text {now}.txt") } else { format!("Shared text {now} ({n}).txt") };
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+            Ok(mut f) => {
+                f.write_all(text.as_bytes()).ok()?;
+                return Some(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Seconds since the epoch, for file names.
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    let path = dir.join(format!("Shared text {stamp}.txt"));
-    std::fs::write(&path, text).ok()?;
-    Some(path)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
 }
 
 fn human_bytes(b: f64) -> String {
@@ -1134,6 +1180,30 @@ impl QuickShareApp {
                     .when_some(self.firewall_msg.clone(), |d, m| {
                         d.child(div().text_xs().text_color(theme.muted_foreground).child(m))
                     }),
+            );
+        }
+
+        if !self.skipped_empty.is_empty() {
+            body = body.child(
+                h_flex()
+                    .p_3()
+                    .gap_3()
+                    .rounded_lg()
+                    .bg(theme.accent)
+                    .child(div().flex_1().text_sm().child(format!(
+                        "Left out {}: it's empty, and phones refuse empty files.",
+                        self.skipped_empty.join(", ")
+                    )))
+                    .child(
+                        Button::new("dismiss-empty")
+                            .ghost()
+                            .small()
+                            .label("OK")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.skipped_empty.clear();
+                                cx.notify();
+                            })),
+                    ),
             );
         }
 

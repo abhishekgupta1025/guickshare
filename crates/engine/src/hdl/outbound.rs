@@ -945,7 +945,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                         payload_id: Some(
                             rand::rng().random::<i64>().unsigned_abs() as i64 & i64::MAX,
                         ),
-                        name: Some(fname.to_os_string().into_string().unwrap()),
+                        name: Some(fname.to_string_lossy().into_owned()),
                         size: Some(fmetadata.size() as i64),
                         mime_type: Some(ftype),
                         r#type: Some(meta_type.into()),
@@ -1811,6 +1811,44 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
 
                             info!("> Currently sending {:?}", curr_state.file_url);
                             if curr_state.bytes_transferred == curr_state.total_size {
+                                // An empty file has no data chunk to carry the
+                                // lastChunk flag; send it on its own, or the
+                                // receiver waits for it forever.
+                                if curr_state.total_size == 0 {
+                                    let wrapper = location_nearby_connections::OfflineFrame {
+                                        version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+                                        v1: Some(location_nearby_connections::V1Frame {
+                                            r#type: Some(location_nearby_connections::v1_frame::FrameType::PayloadTransfer.into()),
+                                            payload_transfer: Some(PayloadTransferFrame {
+                                                packet_type: Some(PacketType::Data.into()),
+                                                payload_chunk: Some(PayloadChunk {
+                                                    offset: Some(0),
+                                                    flags: Some(1), // lastChunk
+                                                    body: Some(vec![]),
+                                                    index: Some(0),
+                                                    ..Default::default()
+                                                }),
+                                                payload_header: Some(PayloadHeader {
+                                                    id: Some(current),
+                                                    r#type: Some(payload_header::PayloadType::File.into()),
+                                                    total_size: Some(0),
+                                                    is_sensitive: Some(false),
+                                                    file_name: curr_state
+                                                        .file_url
+                                                        .file_name()
+                                                        .map(|name| name.to_string_lossy().into_owned()),
+                                                    parent_folder: Some(String::new()),
+                                                    ..Default::default()
+                                                }),
+                                                ..Default::default()
+                                            }),
+                                            ..Default::default()
+                                        }),
+                                    };
+                                    tokio::time::timeout(CHUNK_WRITE_TIMEOUT, self.encrypt_and_send(&wrapper))
+                                        .await
+                                        .map_err(|_| anyhow!("chunk write stalled (peer stopped reading)"))??;
+                                }
                                 debug!("File {current} finished");
                                 self.update_state(
                                     |e| {

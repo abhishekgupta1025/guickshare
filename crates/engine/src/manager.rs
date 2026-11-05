@@ -65,19 +65,25 @@ impl TcpServer {
                 Some(i) = self.connect_receiver.recv() => {
                     info!("{INNER_NAME}: connect_receiver: got {:?}", i);
                     let report_id = i.id.clone();
-                    if let Err(e) = self.connect(cctk, i).await {
-                        error!("{INNER_NAME}: error sending: {}", e.to_string());
-                        // Surface the failure -- a click that only dies in the
-                        // log looks like a dead button in the UI.
-                        let _ = self.sender.send(ChannelMessage {
-                            id: report_id,
-                            msg: channel::Message::Client(MessageClient {
-                                kind: TransferKind::Outbound,
-                                state: Some(TransferState::Disconnected),
-                                metadata: Default::default(),
-                            }),
-                        });
-                    }
+                    // Its own task: a BLE send can spend a minute scanning and
+                    // dialling, and awaiting it here stopped this loop from
+                    // accepting incoming connections meanwhile.
+                    let out = Outgoing { endpoint_id: self.endpoint_id, sender: self.sender.clone() };
+                    tokio::spawn(async move {
+                        if let Err(e) = out.connect(cctk, i).await {
+                            error!("{INNER_NAME}: error sending: {}", e.to_string());
+                            // Surface the failure -- a click that only dies in the
+                            // log looks like a dead button in the UI.
+                            let _ = out.sender.send(ChannelMessage {
+                                id: report_id,
+                                msg: channel::Message::Client(MessageClient {
+                                    kind: TransferKind::Outbound,
+                                    state: Some(TransferState::Disconnected),
+                                    metadata: Default::default(),
+                                }),
+                            });
+                        }
+                    });
                 }
                 r = self.tcp_listener.accept() => {
                     match r {
@@ -149,8 +155,16 @@ impl TcpServer {
 
         Ok(())
     }
+}
 
-    /// To be called inside a separate task if we want to handle concurrency
+/// The send side of the server, split off so each send runs in its own task.
+#[derive(Clone)]
+struct Outgoing {
+    endpoint_id: [u8; 4],
+    sender: Sender<ChannelMessage>,
+}
+
+impl Outgoing {
     pub async fn connect(&self, ctk: CancellationToken, si: SendInfo) -> Result<(), anyhow::Error> {
         #[cfg(all(feature = "experimental", target_os = "linux"))]
         if si.ble {

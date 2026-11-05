@@ -20,6 +20,10 @@ use crate::hdl::{BleScanSuppressor, InboundRequest, request_advert_cycle};
 
 const INNER_NAME: &str = "ReceiverGattServer";
 
+/// Largest weave message we reassemble; the phone's frames over BLE are a
+/// few KB, so this only stops a misbehaving peer.
+const MAX_WEAVE_MESSAGE: usize = 1 << 20;
+
 // Nearby Connections copresence GATT service + advertisement slot-0 characteristic.
 const QS_GATT_SERVICE: u16 = 0xFEF3;
 const QS_ADV_SLOT0_UUID: &str = "00000000-0000-3000-8000-000000000000";
@@ -500,6 +504,17 @@ async fn weave_session_inner(
                     continue;
                 }
                 // Data weave packet: reassemble first..last into a message.
+                // A first packet starts a new message whatever came before,
+                // and a message that never ends is dropped rather than grown
+                // without bound.
+                if hdr & WEAVE_FIRST_BIT != 0 {
+                    reasm.clear();
+                }
+                if reasm.len() + pkt.len() > MAX_WEAVE_MESSAGE {
+                    warn!("{INNER_NAME}: weave message over {MAX_WEAVE_MESSAGE} bytes; dropping it");
+                    reasm.clear();
+                    continue;
+                }
                 reasm.extend_from_slice(&pkt[1..]);
                 if hdr & WEAVE_LAST_BIT == 0 {
                     continue;

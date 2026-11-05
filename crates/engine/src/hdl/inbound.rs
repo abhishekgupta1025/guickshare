@@ -1788,6 +1788,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                 continue;
             };
 
+            // The download folder may not exist yet (fresh install, or the
+            // user deleted it).
+            if let Some(dir) = mfi.file_url.parent() {
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("creating download folder {}", dir.display()))?;
+            }
             // create_new: never overwrite, and fail rather than follow a
             // symlink planted at the destination.
             let file = std::fs::OpenOptions::new()
