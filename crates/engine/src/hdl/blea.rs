@@ -41,6 +41,9 @@ const INNER_NAME: &str = "BleAdvertiser";
 /// advertising.
 const NUDGE_MIN_INTERVAL: Duration = Duration::from_millis(100);
 const NUDGE_MAX_INTERVAL: Duration = Duration::from_millis(150);
+/// Identical nudge advertisements registered at once, staggered across one
+/// 1.28 s interval.
+const NUDGE_INSTANCES: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct BleAdvertiser {
@@ -90,8 +93,32 @@ impl BleAdvertiser {
                     .await?
             }
         };
+        // Extra identical instances give a faster effective rate without
+        // BlueZ's Experimental mode: with 4, the background phone caught the
+        // nudge in 0-0.7 s (vs 0.1-3.0 s with 1), and start to connected was
+        // 3.0-4.0 s (vs 2.7-10.0 s); 6 cold runs each, S22 Ultra, 2026-11-06.
+        // The adapter has 14 advertising sets; the receiver advert uses 2.
+        let extra = NUDGE_INSTANCES - 1;
+        let mut extras = Vec::new();
+        for i in 0..extra {
+            // Stagger the registrations so the instances' events spread out.
+            tokio::time::sleep(Duration::from_millis(1280 / (extra as u64 + 1))).await;
+            match self
+                .adapter
+                .advertise(self.get_advertisement(service_uuid, SERVICE_DATA))
+                .await
+            {
+                Ok(h) => extras.push(h),
+                Err(e) => {
+                    debug!("{INNER_NAME}: extra nudge instance {i} refused: {e}");
+                    break;
+                }
+            }
+        }
+        info!("{INNER_NAME}: nudging with {} instance(s)", 1 + extras.len());
         ctk.cancelled().await;
         info!("{INNER_NAME}: tracker cancelled, returning");
+        drop(extras);
         drop(handle);
 
         Ok(())
