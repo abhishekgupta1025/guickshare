@@ -14,6 +14,34 @@ pub enum Appearance {
     Dark,
 }
 
+/// How transfers that start over Bluetooth pick their link.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Connection {
+    /// Bluetooth for small files, the shared Wi-Fi if it works, otherwise a
+    /// direct Wi-Fi link.
+    #[default]
+    Automatic,
+    /// Never leave Bluetooth.
+    Bluetooth,
+    /// Only the shared Wi-Fi network; Bluetooth if it doesn't work.
+    SameWifi,
+    /// Always a direct phone-to-PC Wi-Fi link.
+    DirectWifi,
+}
+
+impl Connection {
+    pub fn to_engine(self) -> rqs_lib::hdl::route::ConnectionPreference {
+        use rqs_lib::hdl::route::ConnectionPreference as P;
+        match self {
+            Connection::Automatic => P::Automatic,
+            Connection::Bluetooth => P::BluetoothOnly,
+            Connection::SameWifi => P::SameWifi,
+            Connection::DirectWifi => P::DirectWifi,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -34,6 +62,8 @@ pub struct Settings {
     pub firewall_rules_version: u32,
     /// Closing the window keeps GuickShare running in the tray.
     pub background_on_close: bool,
+    /// Link choice for transfers that start over Bluetooth.
+    pub connection: Connection,
 }
 
 impl Default for Settings {
@@ -47,6 +77,7 @@ impl Default for Settings {
             firewall_rule_added: false,
             firewall_rules_version: 0,
             background_on_close: true,
+            connection: Connection::Automatic,
         }
     }
 }

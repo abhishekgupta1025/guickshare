@@ -205,6 +205,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                     total_bytes: Default::default(),
                     ack_bytes: Default::default(),
                     medium: None,
+                    route_note: None,
                 }),
                 ..Default::default()
             },

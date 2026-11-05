@@ -298,11 +298,30 @@ impl TcpServer {
             rdi,
         );
         or.state.medium = Some(crate::hdl::info::TransferMedium::Bluetooth);
-        if total_bytes <= SMALL_SEND_BYTES {
-            // BLE_L2CAP (10) only: the phone (advertiser) has no Wi-Fi medium
-            // in common with us, so it never offers an upgrade.
+        use crate::hdl::route::{ConnectionPreference as Pref, RouteNote};
+        let pref = crate::hdl::route::connection_preference();
+        let note = |or: &mut OutboundRequest<_>, n: RouteNote| {
+            if let Some(m) = or.state.transfer_metadata.as_mut() {
+                m.route_note = Some(n);
+            }
+        };
+        // The mediums we advertise bound what the phone may offer: BLE_L2CAP
+        // (10) alone means it never offers an upgrade.
+        if pref == Pref::BluetoothOnly {
+            info!("{INNER_NAME}: the user chose Bluetooth only; no Wi-Fi upgrade");
+            or.set_mediums(vec![10]);
+            note(&mut or, RouteNote::PreferBluetooth);
+        } else if pref == Pref::SameWifi {
+            info!("{INNER_NAME}: the user chose the shared Wi-Fi only");
+            or.set_mediums(vec![5, 10]);
+        } else if pref == Pref::DirectWifi {
+            info!("{INNER_NAME}: the user chose direct Wi-Fi");
+            or.set_mediums(vec![8, 3, 10]);
+            note(&mut or, RouteNote::PreferDirect);
+        } else if total_bytes <= SMALL_SEND_BYTES {
             info!("{INNER_NAME}: {total_bytes}-byte payload; BLE only, no Wi-Fi upgrade");
             or.set_mediums(vec![10]);
+            note(&mut or, RouteNote::SmallPayload);
         } else {
             // Advertise WIFI_LAN (5) + WIFI_DIRECT (8) + WIFI_HOTSPOT (3) +
             // BLE_L2CAP (10). The phone (advertiser) picks the best and offers it:

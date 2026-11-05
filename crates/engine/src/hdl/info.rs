@@ -87,4 +87,6 @@ pub struct TransferMetadata {
     pub ack_bytes: u64,
     /// The link currently in use; `None` until known.
     pub medium: Option<TransferMedium>,
+    /// Why the transfer is on that link, when there's something to explain.
+    pub route_note: Option<crate::hdl::route::RouteNote>,
 }

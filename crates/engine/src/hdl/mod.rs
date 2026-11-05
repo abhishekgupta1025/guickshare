@@ -42,6 +42,7 @@ pub use hotspot::*;
 mod inbound;
 pub use inbound::*;
 pub mod info;
+pub mod route;
 mod mdns_discovery;
 pub use mdns_discovery::*;
 mod mdns;
@@ -211,6 +212,7 @@ mod throttle_tests {
                 total_bytes: total,
                 ack_bytes: ack,
                 medium: None,
+                route_note: None,
             }),
             ..Default::default()
         }

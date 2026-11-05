@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -36,6 +35,7 @@ use crate::securemessage::{
 };
 use crate::sharing_nearby::wifi_credentials_metadata::SecurityType;
 use crate::sharing_nearby::{paired_key_result_frame, text_metadata};
+use crate::hdl::route::{ConnectionPreference, RouteNote};
 use crate::utils::{
     DeviceType, RemoteDeviceInfo, encode_point, gen_ecdsa_keypair, gen_random, get_download_dir,
     hkdf_extract_expand, read_raw_frame, stream_read_exact, to_four_digit_string,
@@ -71,110 +71,6 @@ mod dest_name_tests {
             dest_file_name("data.tmp", "application/octet-stream"),
             "data.tmp"
         );
-    }
-}
-
-/// Networks (by this PC's /24) where a Wi-Fi LAN upgrade recently failed.
-/// Guest networks often isolate clients: both devices share a subnet, yet
-/// can't connect. Each futile LAN offer costs 10-15 s, and the phone pauses
-/// the payload while an upgrade is in flight, so a remembered failure skips
-/// straight to the hotspot path. Kept on disk (`lan-failures` in the state
-/// dir) so it survives app restarts; wall-clock times for that reason.
-static LAN_FAILED: std::sync::LazyLock<std::sync::Mutex<HashMap<[u8; 3], std::time::SystemTime>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(load_lan_failures()));
-const LAN_FAILURE_MEMORY: Duration = Duration::from_secs(3600);
-
-fn network_key() -> Option<[u8; 3]> {
-    crate::utils::local_ipv4().map(|ip| [ip[0], ip[1], ip[2]])
-}
-
-/// `$XDG_STATE_HOME/guickshare/lan-failures` (default `~/.local/state/...`),
-/// next to the app's logs.
-fn lan_failures_path() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state")))?;
-    Some(base.join("guickshare").join("lan-failures"))
-}
-
-/// One `a.b.c <unix seconds>` line per network; anything malformed or
-/// expired is dropped.
-fn parse_lan_failures(text: &str, now: std::time::SystemTime) -> HashMap<[u8; 3], std::time::SystemTime> {
-    let mut map = HashMap::new();
-    for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(net), Some(secs)) = (parts.next(), parts.next()) else { continue };
-        let octets: Vec<u8> = net.split('.').filter_map(|o| o.parse().ok()).collect();
-        let (Ok(key), Ok(secs)) = (<[u8; 3]>::try_from(octets), secs.parse::<u64>()) else { continue };
-        let at = std::time::UNIX_EPOCH + Duration::from_secs(secs);
-        if now.duration_since(at).is_ok_and(|age| age < LAN_FAILURE_MEMORY) {
-            map.insert(key, at);
-        }
-    }
-    map
-}
-
-fn format_lan_failures(map: &HashMap<[u8; 3], std::time::SystemTime>) -> String {
-    let mut out = String::new();
-    for (k, at) in map {
-        if let Ok(d) = at.duration_since(std::time::UNIX_EPOCH) {
-            out.push_str(&format!("{}.{}.{} {}\n", k[0], k[1], k[2], d.as_secs()));
-        }
-    }
-    out
-}
-
-fn load_lan_failures() -> HashMap<[u8; 3], std::time::SystemTime> {
-    lan_failures_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|t| parse_lan_failures(&t, std::time::SystemTime::now()))
-        .unwrap_or_default()
-}
-
-fn save_lan_failures(map: &HashMap<[u8; 3], std::time::SystemTime>) {
-    let Some(path) = lan_failures_path() else { return };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Err(e) = std::fs::write(&path, format_lan_failures(map)) {
-        debug!("couldn't save {}: {e}", path.display());
-    }
-}
-
-fn remember_lan_result(ok: bool) {
-    let (Some(key), Ok(mut map)) = (network_key(), LAN_FAILED.lock()) else { return };
-    let changed = if ok {
-        map.remove(&key).is_some()
-    } else {
-        map.insert(key, std::time::SystemTime::now());
-        true
-    };
-    if changed {
-        save_lan_failures(&map);
-    }
-}
-
-fn lan_recently_failed() -> bool {
-    let (Some(key), Ok(map)) = (network_key(), LAN_FAILED.lock()) else { return false };
-    map.get(&key).is_some_and(|at| at.elapsed().is_ok_and(|age| age < LAN_FAILURE_MEMORY))
-}
-
-#[cfg(test)]
-mod lan_failure_tests {
-    use super::*;
-
-    #[test]
-    fn round_trips_and_drops_expired_or_bad_lines() {
-        let now = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-        let mut map = HashMap::new();
-        map.insert([10, 145, 85], now - Duration::from_secs(60));
-        let mut text = format_lan_failures(&map);
-        text.push_str("192.168.1 1799990000\n"); // two hours old
-        text.push_str("garbage\n1.2.3.4 5\n");
-        let back = parse_lan_failures(&text, now);
-        assert_eq!(back.len(), 1);
-        assert_eq!(back[&[10, 145, 85]], now - Duration::from_secs(60));
     }
 }
 
@@ -362,6 +258,10 @@ pub struct InboundRequest<S = TcpStream> {
     in_bwu: bool,
     /// The session has moved to Wi-Fi.
     upgraded: bool,
+    /// A same-network failure from this transfer has been recorded.
+    lan_failure_recorded: bool,
+    /// Why the transfer is on its current link (shown to the user).
+    route_note: Option<RouteNote>,
     /// WIFI_LAN offers the peer has rejected in this session.
     lan_failures: u8,
     /// When to re-offer the Wi-Fi upgrade, if scheduled.
@@ -403,6 +303,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             accept_held_since: None,
             in_bwu: false,
             upgraded: false,
+            lan_failure_recorded: false,
+            route_note: None,
             lan_failures: 0,
             bwu_retry_at: None,
             remote_ip: None,
@@ -456,7 +358,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
         self.bwu_attempts = self.bwu_attempts.saturating_add(1);
         if !self.bwu_try_hotspot {
             self.lan_failures = self.lan_failures.saturating_add(1);
-            remember_lan_result(false);
+            // Evidence the *network* blocks phone-to-PC connections only if
+            // the phone said it was on our subnet; a phone briefly off Wi-Fi
+            // (its share sheet does that) proves nothing. One per transfer.
+            let same_subnet = self.remote_ip.is_some_and(crate::utils::same_subnet);
+            if same_subnet && !self.lan_failure_recorded {
+                self.lan_failure_recorded = true;
+                crate::hdl::route::record_lan_failure();
+            }
+        }
+        if crate::hdl::route::connection_preference() == ConnectionPreference::SameWifi {
+            // The user wants the shared Wi-Fi only: keep re-offering it with
+            // backoff, stay on Bluetooth meanwhile.
+            self.bwu_try_hotspot = false;
+            self.route_note = Some(RouteNote::SameWifiUnavailable);
+            self.schedule_bwu_retry();
+            return;
         }
         let accepted = self.consent_given || self.state.state == TransferState::ReceivingFiles;
         let lan_plausible = crate::utils::local_ipv4().is_some();
@@ -470,6 +387,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             self.bwu_try_hotspot = true;
             self.bwu_retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
             info!("BWU: Wi-Fi LAN already failed after consent; going to the hotspot");
+            if self.route_note.is_none() {
+                self.route_note = Some(RouteNote::SameWifiFailed);
+            }
         } else if lan_plausible && !accepted {
             self.bwu_try_hotspot = false;
             self.bwu_retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(4));
@@ -1718,6 +1638,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                 total_bytes,
                 ack_bytes: Default::default(),
                 medium: None,
+                route_note: None,
             };
 
             info!("Asking for user consent: {:?}", metadata);
@@ -1746,6 +1667,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                         total_bytes: Default::default(),
                         ack_bytes: Default::default(),
                         medium: None,
+                        route_note: None,
                     };
 
                     info!("Asking for user consent: {:?}", metadata);
@@ -1773,6 +1695,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                         total_bytes: Default::default(),
                         ack_bytes: Default::default(),
                         medium: None,
+                        route_note: None,
                     };
 
                     info!("Asking for user consent: {:?}", metadata);
@@ -1809,6 +1732,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                 total_bytes: Default::default(),
                 ack_bytes: Default::default(),
                 medium: None,
+                route_note: None,
             };
 
             self.update_state(
@@ -1906,6 +1830,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
     fn upgrade_expected(&self) -> bool {
         self.bwu_tcp_port.is_some()
             && !self.upgraded
+            && crate::hdl::route::connection_preference() != ConnectionPreference::BluetoothOnly
             && (self.in_bwu || self.bwu_pending || self.bwu_retry_at.is_some())
     }
 
@@ -2327,11 +2252,6 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         Ok(())
     }
 
-    /// Run the Wi-Fi bandwidth upgrade: offer a TCP path over the (encrypted) BLE
-    /// channel, accept the phone, exchange the plaintext CLIENT_INTRODUCTION/ACK,
-    /// drain the BLE channel, then swap the socket to TCP so the (large) payload
-    /// streams over Wi-Fi with the same keys/sequence numbers. On failure the
-    /// session stays on BLE — never worse than BLE-only.
     /// Runs one bandwidth-upgrade attempt, then sends a held Accept (see
     /// `accept_transfer`) once the upgrade has settled: after a successful
     /// switch (over Wi-Fi), or when no further attempt is due within a few
@@ -2341,6 +2261,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         self.in_bwu = true;
         let result = self.do_bwu_attempt().await;
         self.in_bwu = false;
+        self.publish_route_note().await;
         if let Some(since) = self.accept_held_since {
             let now = tokio::time::Instant::now();
             let another_soon = self
@@ -2364,14 +2285,45 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         result
     }
 
+    /// Shows the latest `route_note` on the transfer, if it changed.
+    async fn publish_route_note(&mut self) {
+        let note = self.route_note;
+        let current = self.state.transfer_metadata.as_ref().and_then(|m| m.route_note);
+        if note.is_some() && note != current {
+            self.update_state(
+                |e| {
+                    if let Some(m) = e.transfer_metadata.as_mut() {
+                        m.route_note = note;
+                    }
+                },
+                true,
+            )
+            .await;
+        }
+    }
+
+    /// Run the Wi-Fi bandwidth upgrade: offer a TCP path over the (encrypted) BLE
+    /// channel, accept the phone, exchange the plaintext CLIENT_INTRODUCTION/ACK,
+    /// drain the BLE channel, then swap the socket to TCP so the (large) payload
+    /// streams over Wi-Fi with the same keys/sequence numbers. On failure the
+    /// session stays on BLE — never worse than BLE-only.
     async fn do_bwu_attempt(&mut self) -> Result<(), anyhow::Error> {
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
 
+        let pref = crate::hdl::route::connection_preference();
+        if pref == ConnectionPreference::BluetoothOnly {
+            debug!("BWU: the user chose Bluetooth only");
+            self.route_note = Some(RouteNote::PreferBluetooth);
+            self.bwu_retry_at = None;
+            return Ok(());
+        }
         // Small payloads (and text) finish over BLE before an upgrade could
-        // help; a hotspot for them only knocks this PC off its Wi-Fi.
+        // help; a hotspot for them only knocks this PC off its Wi-Fi. A user
+        // who asked for direct Wi-Fi gets it regardless.
         let total = self.state.transfer_metadata.as_ref().map_or(0, |m| m.total_bytes);
-        if total <= HOLD_ACCEPT_MIN_BYTES {
+        if total <= HOLD_ACCEPT_MIN_BYTES && pref != ConnectionPreference::DirectWifi {
             debug!("BWU: {total}-byte payload; staying on BLE");
+            self.route_note = Some(RouteNote::SmallPayload);
             self.bwu_retry_at = None;
             return Ok(());
         }
@@ -2385,14 +2337,31 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         // host a hotspot the phone joins. A failed attempt flips the choice
         // for the retry, so a wrong guess costs one round, never the transfer.
         if self.bwu_attempts == 0 {
-            self.bwu_try_hotspot = match self.remote_ip {
-                Some(ip) => !crate::utils::same_subnet(ip),
-                None => crate::utils::local_ipv4().is_none(),
-            };
-            if !self.bwu_try_hotspot && lan_recently_failed() {
-                info!("BWU: Wi-Fi LAN failed on this network recently (client isolation?); using the hotspot path");
-                self.bwu_try_hotspot = true;
+            match pref {
+                ConnectionPreference::DirectWifi => {
+                    info!("BWU: the user chose direct Wi-Fi; using the hotspot path");
+                    self.bwu_try_hotspot = true;
+                    self.route_note = Some(RouteNote::PreferDirect);
+                }
+                ConnectionPreference::SameWifi => self.bwu_try_hotspot = false,
+                _ => {
+                    self.bwu_try_hotspot = match self.remote_ip {
+                        Some(ip) => !crate::utils::same_subnet(ip),
+                        None => crate::utils::local_ipv4().is_none(),
+                    };
+                    if self.bwu_try_hotspot {
+                        self.route_note = Some(RouteNote::NoSharedNetwork);
+                    } else if crate::hdl::route::network_blocks_lan() {
+                        info!("BWU: Wi-Fi LAN failed on this network recently (client isolation?); using the hotspot path");
+                        self.bwu_try_hotspot = true;
+                        self.route_note = Some(RouteNote::NetworkBlockedBefore);
+                    }
+                }
             }
+        }
+        // "Same Wi-Fi only" never hosts a hotspot.
+        if pref == ConnectionPreference::SameWifi {
+            self.bwu_try_hotspot = false;
         }
         if self.bwu_try_hotspot {
             // Hosting a hotspot tears this machine off its own Wi-Fi -- don't
@@ -2514,7 +2483,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         self.socket = crate::hdl::MigratableStream::Tcp(tcp);
         self.upgraded = true;
         info!("BWU: upgraded to Wi-Fi-LAN; payload continues over TCP");
-        remember_lan_result(true);
+        crate::hdl::route::record_lan_success();
         self.state.medium = Some(crate::hdl::info::TransferMedium::WifiLan);
         // Announce ourselves on the new channel (both sides restart keep-alives
         // after a channel switch); also un-sticks a sender waiting to see the

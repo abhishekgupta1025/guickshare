@@ -51,6 +51,7 @@ fn main() {
     let _log_guard = init_logging();
 
     let settings = settings::Settings::load();
+    rqs_lib::hdl::route::set_connection_preference(settings.connection.to_engine());
     let (engine, events) = bridge::start(bridge::EngineConfig {
         device_name: Some(settings.device_name.clone().unwrap_or_else(ui::hostname)),
         download_dir: settings.effective_download_dir(),

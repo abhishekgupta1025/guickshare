@@ -19,7 +19,8 @@ use crate::bridge::{Command, EngineEvent, EngineHandle};
 use crate::firewall::{self, Firewall};
 use crate::notifier::{Notifier, NotifyAction};
 use crate::tray::{PendingRequest, Tray, TrayAction, TrayState};
-use crate::settings::{Appearance, Settings};
+use crate::settings::{Appearance, Connection, Settings};
+use rqs_lib::hdl::route::RouteNote;
 
 actions!(quickshare, [Paste, Quit]);
 
@@ -878,6 +879,25 @@ fn medium_label(m: TransferMedium) -> &'static str {
     }
 }
 
+/// Why a transfer is on its link, in words.
+fn route_note_text(n: RouteNote) -> &'static str {
+    match n {
+        RouteNote::SmallPayload => "Small file: Bluetooth is quicker than setting up Wi-Fi",
+        RouteNote::PreferBluetooth => "Bluetooth only, as set in Connection. Slow for big files.",
+        RouteNote::SameWifiUnavailable => {
+            "The shared Wi-Fi isn't reachable, so this stays on Bluetooth (Connection: same Wi-Fi only)"
+        }
+        RouteNote::PreferDirect => {
+            "Direct Wi-Fi, as set in Connection. This PC leaves its Wi-Fi during the transfer."
+        }
+        RouteNote::NetworkBlockedBefore => {
+            "This network blocked phone-to-PC connections in recent transfers, so a direct Wi-Fi link is used"
+        }
+        RouteNote::SameWifiFailed => "The shared Wi-Fi didn't connect, so a direct Wi-Fi link is used",
+        RouteNote::NoSharedNetwork => "No shared Wi-Fi with the phone, so a direct Wi-Fi link is used",
+    }
+}
+
 /// "via <link>", plus why progress is paused when that's expected.
 fn link_note(t: &Transfer) -> Option<String> {
     let medium = t.meta.as_ref().and_then(|m| m.medium)?;
@@ -1367,6 +1387,39 @@ impl QuickShareApp {
             card = card.child(div().text_xs().text_color(theme.muted_foreground).child(note));
         }
 
+        // Why this link: explain the routing choice and offer to change it.
+        if let Some(rn) = meta.and_then(|m| m.route_note)
+            && t.is_active()
+        {
+            let mut row = h_flex()
+                .gap_2()
+                .items_center()
+                .child(div().flex_1().text_xs().text_color(theme.muted_foreground).child(route_note_text(rn)));
+            if rn == RouteNote::NetworkBlockedBefore {
+                row = row.child(
+                    Button::new(SharedString::from(format!("route-forget-{ix}")))
+                        .ghost()
+                        .xsmall()
+                        .label("Try same Wi-Fi next time")
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            rqs_lib::hdl::route::forget_blocking_networks();
+                            cx.notify();
+                        })),
+                );
+            }
+            row = row.child(
+                Button::new(SharedString::from(format!("route-change-{ix}")))
+                    .ghost()
+                    .xsmall()
+                    .label("Change")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_settings = true;
+                        cx.notify();
+                    })),
+            );
+            card = card.child(row);
+        }
+
         if let Some(summary) = meta.and_then(payload_summary) {
             card = card.child(div().text_sm().truncate().child(summary));
         }
@@ -1592,6 +1645,62 @@ impl QuickShareApp {
             );
         }
 
+        let connection_button = |id: &'static str, label: &'static str, value: Connection| {
+            Button::new(id)
+                .small()
+                .label(label)
+                .selected(self.settings.connection == value)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.settings.connection = value;
+                    this.settings.save();
+                    rqs_lib::hdl::route::set_connection_preference(value.to_engine());
+                    cx.notify();
+                }))
+        };
+        let connection_desc = match self.settings.connection {
+            Connection::Automatic => {
+                "Bluetooth for small files, your shared Wi-Fi when it works, otherwise a direct Wi-Fi link."
+            }
+            Connection::Bluetooth => {
+                "Never switches to Wi-Fi. Your PC stays online, but it's slow: about 25 KB/s (2 MB takes over a minute)."
+            }
+            Connection::SameWifi => {
+                "Only your shared Wi-Fi network. If phone and PC can't reach each other on it, the transfer stays on Bluetooth."
+            }
+            Connection::DirectWifi => {
+                "Always a direct phone-to-PC Wi-Fi link, even on a shared network. Your PC leaves its Wi-Fi during the transfer."
+            }
+        };
+        let blocked = rqs_lib::hdl::route::blocking_networks();
+        let mut blocked_row = v_flex().gap_1();
+        if !blocked.is_empty() {
+            blocked_row = blocked_row.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "Skipping the shared Wi-Fi on {} for now: it blocked phone-to-PC connections twice in the last 30 minutes.",
+                                blocked.join(", ")
+                            )),
+                    )
+                    .child(
+                        Button::new("forget-blocked")
+                            .ghost()
+                            .small()
+                            .label("Forget")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                rqs_lib::hdl::route::forget_blocking_networks();
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
         let appearance_button = |id: &'static str, label: &'static str, value: Appearance| {
             Button::new(id)
                 .small()
@@ -1619,6 +1728,22 @@ impl QuickShareApp {
                             .child(appearance_button("appearance-light", "Light", Appearance::Light))
                             .child(appearance_button("appearance-dark", "Dark", Appearance::Dark)),
                     ),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(section("Connection", "For transfers without a shared network, or that start over Bluetooth."))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(connection_button("conn-auto", "Automatic", Connection::Automatic))
+                            .child(connection_button("conn-bt", "Bluetooth only", Connection::Bluetooth))
+                            .child(connection_button("conn-lan", "Same Wi-Fi network", Connection::SameWifi))
+                            .child(connection_button("conn-direct", "Direct Wi-Fi", Connection::DirectWifi)),
+                    )
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(connection_desc))
+                    .child(blocked_row),
             )
             .child(
                 v_flex()
