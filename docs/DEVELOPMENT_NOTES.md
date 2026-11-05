@@ -16,6 +16,7 @@ COSMIC, rtw89 Wi-Fi+BT).
 | Tray accept on COSMIC, background mode, notifications | works |
 | Phone -> PC, 2 MB, no shared network (guest Wi-Fi), 2026-11-05 | request 0.6-1.0 s after connect; 12-26 s tap-to-done (was 69 s); swap to Wi-Fi 0.1-0.3 s |
 | PC -> phone, 2 MB, no shared network, phone in background, 2026-11-05 | 3/3 OK, 11-14 s incl. handshake (plus 17-52 s to discover the phone) |
+| PC -> phone, start to connected, phone idle 60 s, 2026-11-06 | 3.6-9.5 s (was 8.4-15.6 s), 3/3 OK |
 | Phone -> PC, 64 KB, BLE only (`GUICKSHARE_NO_BWU=1`) | 2.4 s, ~27 KB/s over L2CAP |
 
 ## Hard-won protocol facts (from the phone's own logcat)
@@ -85,9 +86,21 @@ COSMIC, rtw89 Wi-Fi+BT).
    root cause is phone-side state, see the protocol facts. Confirm whether
    clean sessions keep the phone out of it (run many back-to-back sends);
    find any other trigger. Workaround: force-stop Play Services.
-2. **Discovering a background phone when sending takes 17-52 s** (PC ->
-   phone, Fast Init nudge then GATT). The handshake itself is ~1 s. Next:
-   time each discovery stage (nudge, header advert, GATT slot reads).
+2. **Discovering a background phone when sending** (PC -> phone). Measured
+   2026-11-06, phone idle 60 s: start to connected is now 3.6-9.5 s. Stages:
+   - Phone catching our 0xFE2C nudge: 0.2-7 s usually, 18 s once (and
+     49-56 s on 2026-11-05). In the background the phone scans for it only
+     in `SCAN_MODE_AMBIENT_DISCOVERY` (very low duty cycle); once caught it
+     switches to MIDGROUND/EVERYONE within ~40 ms. Our nudge goes out every
+     1.28 s (BlueZ default). Asking for 100-150 ms is accepted and silently
+     ignored unless bluetoothd runs with `Experimental = true`. Next: try
+     several identical nudge instances (the adapter has 14) for a faster
+     effective rate without Experimental; find what makes the rare 18-50 s
+     cases.
+   - Discovery now reads a new header advert as soon as it's seen (was:
+     after the 3 s scan window), and keeps that GATT link for the send to
+     reuse (was: a 2.5 s disconnect plus ~0.9 s reconnect). Unused links are
+     dropped after 10 s, never during a send.
 3. Fixed 2026-11-05, watch for regressions: frame reads raced in `select!`
    lost half-read frames (`read_exact` isn't cancel-safe), desyncing the
    stream at the Wi-Fi switch. Probably the old "intermittent stall after a
