@@ -432,6 +432,10 @@ async fn weave_session_inner(
             // Once the encrypted connection is up, upgrade the payload to Wi-Fi.
             if ir.take_bwu_pending() || ir.bwu_retry_due() {
                 if let Err(e) = ir.do_bwu().await {
+                    // The user declined or cancelled while the offer was out.
+                    if matches!(e.downcast_ref(), Some(AppError::NotAnError)) {
+                        break;
+                    }
                     warn!("{INNER_NAME}: BWU failed, staying on BLE: {e}");
                 }
             }
@@ -533,10 +537,11 @@ async fn weave_session_inner(
                 if linger_until.is_none() && weave_wr.write_all(inner).await.is_err() {
                     linger_until = Some(Instant::now() + crate::hdl::PRIOR_CHANNEL_LINGER);
                 }
-                // Acknowledge like Google's BleSocket (see l2cap.rs): without
-                // it the phone's sender waits out a timer per frame.
+                // Acknowledge like Google's BleSocket: the whole message
+                // (hash + entry), see l2cap::build_ack_frame. Without it the
+                // phone's sender waits out a timer per frame.
                 {
-                    let ack = crate::hdl::build_ack_frame(crate::hdl::frame_payload_len(inner));
+                    let ack = crate::hdl::build_ack_frame(msg.len());
                     // build_ack_frame emits [u32 len][message]; weave carries
                     // just the message.
                     let message = &ack[4..];

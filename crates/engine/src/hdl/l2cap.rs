@@ -31,13 +31,6 @@ pub(crate) const SOCKET_CTRL_INTRODUCTION: u8 = 1;
 pub(crate) const SOCKET_CTRL_DISCONNECTION: u8 = 2;
 const SOCKET_CTRL_PACKET_ACK: u8 = 3;
 
-/// Builds a `[u32 len][00 00 00][SocketControlFrame]` acknowledgement for
-/// `acked` received payload bytes. The BLE-socket protocol flow-controls on
-/// these: a sender stalls once too many of its bytes go unacknowledged, so a
-/// receiver that never acks (us, until now) starves the handshake mid-way.
-/// Byte-for-byte the frame the phone itself sends:
-/// `08 03` type=PACKET_ACK, `22 len` ack submessage, `0a 03 fc9f5e` service
-/// id hash, `10 <varint>` received size.
 /// Builds our `[u32 len][00 00 00][SocketControlFrame]` INTRODUCTION.
 /// Google's own BleSocket sends one from both sides at socket start, and the
 /// phone stalls ~4 seconds waiting for the peer's before proceeding without
@@ -64,16 +57,23 @@ pub(crate) fn build_intro_frame() -> Vec<u8> {
     frame
 }
 
-/// The frame length a `[u32 BE len][frame]` entry declares (what Google's
-/// BleSocket acknowledges). Falls back to the bytes after the prefix.
-pub(crate) fn frame_payload_len(entry: &[u8]) -> usize {
-    if entry.len() >= 4 {
-        u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]) as usize
-    } else {
-        entry.len()
-    }
-}
-
+/// Builds a `[u32 len][00 00 00][SocketControlFrame]` acknowledgement for
+/// `acked` received bytes. The BLE-socket protocol flow-controls on these: a
+/// sender that sees too many of its bytes unacknowledged falls back to a
+/// ~2 s timer per frame (1.4 KB/s, and a 20-25 s wait for the transfer
+/// request, since the handshake is about a dozen frames).
+///
+/// `acked` must be the length of the whole message as framed on the socket,
+/// i.e. `[3-byte service hash][u32 len][OfflineFrame]`, everything after the
+/// socket's own u32 prefix. That is what the phone acks for our frames
+/// (btmon, S22 Ultra, 2026-11-05: our 124-byte message -> `PACKET_ACK 124`).
+/// Acking only the inner OfflineFrame left us 7 bytes short per frame. The
+/// shortfall built up until the phone throttled, so the slowness came and
+/// went between sessions.
+///
+/// Byte-for-byte the frame the phone itself sends:
+/// `08 03` type=PACKET_ACK, `22 len` ack submessage, `0a 03 fc9f5e` service
+/// id hash, `10 <varint>` received size.
 pub(crate) fn build_ack_frame(acked: usize) -> Vec<u8> {
     let mut varint = Vec::new();
     let mut v = acked as u64;
@@ -383,12 +383,8 @@ async fn serve_weave_messages(
                 if linger_until.is_none() && local_wr.write_all(&msg[3..]).await.is_err() {
                     linger_until = Some(tokio::time::Instant::now() + crate::hdl::PRIOR_CHANNEL_LINGER);
                 }
-                // Acknowledge, or the phone's sender waits out a ~2 s timer
-                // per frame (measured: one 4 KB chunk every 2 s = ~1.4 KB/s).
-                // Google's BleSocket acks the *frame length* read from the
-                // 4-byte prefix (ReadPayloadLength -> SendPacketAcknowledgement),
-                // not the prefix + frame we used to report.
-                stream.write_all(&build_ack_frame(frame_payload_len(&msg[3..]))).await?;
+                // Ack the whole message (hash + entry); see build_ack_frame.
+                stream.write_all(&build_ack_frame(msg.len())).await?;
             } else {
                 debug!(
                     "{INNER_NAME}: frame for foreign service {}",
@@ -452,28 +448,30 @@ async fn serve_weave_messages(
 }
 
 /// Reads one `[u32 BE length][payload]` frame; `Ok(None)` on clean EOF.
+///
+/// Cancel-safe (see `utils::read_raw_frame`): the bridge loops race this read
+/// against outgoing writes in `select!`. The old `read_exact` version lost
+/// the bytes of a half-read frame whenever the write side won, so the next
+/// "length" was payload ("implausible frame length 944287149"). That happened
+/// right at the Wi-Fi switch, when we send several frames in a row.
+/// `leftover` must hold only the start of the next frame, which every caller
+/// guarantees.
 pub(crate) async fn read_frame(
     stream: &mut Stream,
     leftover: &mut Vec<u8>,
 ) -> Result<Option<Vec<u8>>, anyhow::Error> {
-    let mut len_bytes = [0u8; 4];
-    if leftover.is_empty() {
-        // Distinguish clean EOF from a mid-frame error.
-        match stream.read_exact(&mut len_bytes).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e.into()),
+    match crate::utils::read_raw_frame(stream, leftover, 1 << 20).await {
+        Ok(msg) if msg.is_empty() => anyhow::bail!("implausible frame length 0"),
+        Ok(msg) => Ok(Some(msg)),
+        Err(e)
+            if leftover.is_empty()
+                && e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::UnexpectedEof) =>
+        {
+            Ok(None)
         }
-    } else {
-        read_exact_lo(stream, leftover, &mut len_bytes).await?;
+        Err(e) => Err(e),
     }
-    let len = u32::from_be_bytes(len_bytes) as usize;
-    if len == 0 || len > 1 << 20 {
-        anyhow::bail!("implausible frame length {len}");
-    }
-    let mut msg = vec![0u8; len];
-    read_exact_lo(stream, leftover, &mut msg).await?;
-    Ok(Some(msg))
 }
 
 /// The C++ dialect: BleL2capPacket commands, bare or u16-length-prefixed.
@@ -610,8 +608,32 @@ async fn run_inbound(
         }
         if ir.take_bwu_pending() || ir.bwu_retry_due() {
             if let Err(e) = ir.do_bwu().await {
+                // The user declined or cancelled while the offer was out.
+                if matches!(e.downcast_ref(), Some(AppError::NotAnError)) {
+                    break;
+                }
                 warn!("{INNER_NAME}: BWU failed, staying on L2CAP: {e}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ack_frame_matches_the_phones_own_bytes() {
+        // The phone's PACKET_ACK for our 124-byte message, from btmon
+        // (S22 Ultra, 2026-11-05).
+        assert_eq!(
+            hex::encode(build_ack_frame(124)),
+            "0000000e000000080322070a03fc9f5e107c"
+        );
+        // Two-byte varint: the phone's ack for a 221-byte message.
+        assert_eq!(
+            hex::encode(build_ack_frame(221)),
+            "0000000f000000080322080a03fc9f5e10dd01"
+        );
     }
 }

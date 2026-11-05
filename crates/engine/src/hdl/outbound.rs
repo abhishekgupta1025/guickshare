@@ -44,7 +44,7 @@ use crate::sharing_nearby::{
 };
 use crate::utils::{
     DeviceType, RemoteDeviceInfo, encode_point, gen_ecdsa_keypair, gen_random, hkdf_extract_expand,
-    stream_read_exact, to_four_digit_string,
+    read_raw_frame, stream_read_exact, to_four_digit_string,
 };
 use crate::{DEVICE_NAME, location_nearby_connections, sharing_nearby};
 
@@ -143,6 +143,8 @@ pub struct OutboundRequest<S = TcpStream> {
     pub state: InnerState,
     sender: Sender<ChannelMessage>,
     receiver: Receiver<ChannelMessage>,
+    /// Bytes of a frame whose read was cancelled midway (see `read_raw_frame`).
+    rx_pending: Vec<u8>,
     payload: OutboundPayload,
     /// Mediums advertised to the peer in the ConnectionRequest. Defaults to
     /// Wi-Fi-LAN (the mDNS/TCP send path); a BLE send sets `[Ble, WifiLan]` so
@@ -208,6 +210,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             },
             sender,
             receiver,
+            rx_pending: Vec::new(),
             payload,
             mediums: vec![Medium::WifiLan.into()],
             pending_bwu: None,
@@ -227,8 +230,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
     }
 
     pub async fn handle(&mut self) -> Result<(), anyhow::Error> {
-        // Buffer for the 4-byte length
-        let mut length_buf = [0u8; 4];
 
         tokio::select! {
             i = self.receiver.recv() => {
@@ -266,34 +267,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                     }
                 }
             },
-            h = tokio::time::timeout(crate::hdl::IDLE_TIMEOUT, stream_read_exact(&mut self.socket, &mut length_buf)) => {
-                match h {
+            // Cancel-safe: losing the race mid-frame keeps the partial frame.
+            h = tokio::time::timeout(
+                crate::hdl::IDLE_TIMEOUT,
+                read_raw_frame(&mut self.socket, &mut self.rx_pending, SANE_FRAME_LENGTH as usize),
+            ) => {
+                let frame_data = match h {
                     Ok(r) => r?,
                     Err(_) => {
                         warn!("transfer {}: no data from the peer for {}s; ending the session", self.state.id, crate::hdl::IDLE_TIMEOUT.as_secs());
                         self.update_state(|e| e.state = TransferState::Disconnected, true).await;
                         return Err(anyhow!("peer idle timeout"));
                     }
-                }
+                };
 
-                self._handle(length_buf).await?
+                self._handle(frame_data).await?
             }
         }
 
         Ok(())
     }
 
-    pub async fn _handle(&mut self, length_buf: [u8; 4]) -> Result<(), anyhow::Error> {
-        let msg_length = u32::from_be_bytes(length_buf) as usize;
-        // Ensure the message length is not unreasonably big to avoid allocation attacks
-        if msg_length > SANE_FRAME_LENGTH as usize {
-            error!("Message length too big");
-            return Err(anyhow!("value"));
-        }
-
-        // Allocate buffer for the actual message and read it
-        let mut frame_data = vec![0u8; msg_length];
-        stream_read_exact(&mut self.socket, &mut frame_data).await?;
+    pub async fn _handle(&mut self, frame_data: Vec<u8>) -> Result<(), anyhow::Error> {
 
         let current_state = &self.state;
         // Now determine what will be the request type based on current state
@@ -1084,14 +1079,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
     /// client_seq), and return the OfflineFrame without dispatching to the
     /// payload state machine.
     async fn read_encrypted_offline_frame(&mut self) -> Result<OfflineFrame, anyhow::Error> {
-        let mut len_buf = [0u8; 4];
-        stream_read_exact(&mut self.socket, &mut len_buf).await?;
-        let msg_len = u32::from_be_bytes(len_buf) as usize;
-        if msg_len == 0 || msg_len > SANE_FRAME_LENGTH as usize {
-            return Err(anyhow!("bad frame length {msg_len}"));
+        // Cancel-safe: callers wrap this in timeouts and select! arms.
+        let data =
+            read_raw_frame(&mut self.socket, &mut self.rx_pending, SANE_FRAME_LENGTH as usize)
+                .await?;
+        if data.is_empty() {
+            return Err(anyhow!("bad frame length 0"));
         }
-        let mut data = vec![0u8; msg_len];
-        stream_read_exact(&mut self.socket, &mut data).await?;
 
         let smsg = SecureMessage::decode(&*data)?;
         let mut hmac = HmacSha256::new_from_slice(self.state.recv_hmac_key.as_ref().unwrap())?;
@@ -1455,6 +1449,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             }
         }
 
+        // Bytes of a half-read BLE frame belong to the old channel.
+        if !self.rx_pending.is_empty() {
+            warn!("BWU: dropping {} bytes of a partial BLE frame at the swap", self.rx_pending.len());
+            self.rx_pending.clear();
+        }
         if self.socket.upgrade_to_tcp(tcp) {
             info!("BWU(send): upgraded to Wi-Fi ({medium:?}); payload continues over TCP");
             self.state.medium = Some(medium);
@@ -1622,6 +1621,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             }
         }
 
+        // Bytes of a half-read BLE frame belong to the old channel.
+        if !self.rx_pending.is_empty() {
+            warn!("BWU: dropping {} bytes of a partial BLE frame at the swap", self.rx_pending.len());
+            self.rx_pending.clear();
+        }
         if self.socket.upgrade_to_tcp(tcp) {
             self.hotspot_guard = Some(guard);
             info!("BWU(send): upgraded to our hosted Wi-Fi; payload continues over TCP");

@@ -147,6 +147,118 @@ pub async fn stream_read_exact<S: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+/// Largest single read `read_raw_frame` issues; bounds the scratch buffer.
+const RAW_FRAME_READ_CHUNK: usize = 64 * 1024;
+
+/// Reads one `[u32 BE length][frame]` message and returns the frame,
+/// **cancel-safely**.
+///
+/// The session loops race socket reads against other events in `select!`
+/// (the user's consent, an upgrade's TCP accept, a deadline). `read_exact`
+/// is not cancel-safe: if it loses the race mid-frame, the bytes it already
+/// read are gone and the stream is out of sync for good. Here the partial
+/// frame lives in `pending`, which the session owns, and every await is a
+/// single `read`, which is cancel-safe. A cancelled call loses nothing and
+/// the next call carries on where it stopped.
+///
+/// It never reads past the end of the frame, so `pending` is empty whenever
+/// a frame has been returned and the socket can be swapped safely between
+/// frames.
+pub async fn read_raw_frame<S: tokio::io::AsyncRead + Unpin>(
+    socket: &mut S,
+    pending: &mut Vec<u8>,
+    max_len: usize,
+) -> Result<Vec<u8>, anyhow::Error> {
+    loop {
+        let want = if pending.len() < 4 {
+            4
+        } else {
+            let len = u32::from_be_bytes([pending[0], pending[1], pending[2], pending[3]]) as usize;
+            if len > max_len {
+                pending.clear();
+                return Err(anyhow!("frame length {len} exceeds {max_len}"));
+            }
+            if pending.len() == 4 + len {
+                let frame = pending.split_off(4);
+                pending.clear();
+                return Ok(frame);
+            }
+            pending.reserve(4 + len - pending.len());
+            4 + len
+        };
+        let mut chunk = vec![0u8; (want - pending.len()).min(RAW_FRAME_READ_CHUNK)];
+        let n = socket.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
+        pending.extend_from_slice(&chunk[..n]);
+    }
+}
+
+#[cfg(test)]
+mod read_raw_frame_tests {
+    use super::read_raw_frame;
+    use tokio::io::AsyncWriteExt;
+
+    fn framed(body: &[u8]) -> Vec<u8> {
+        let mut v = (body.len() as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(body);
+        v
+    }
+
+    #[tokio::test]
+    async fn reads_back_to_back_frames_without_over_reading() {
+        let (mut a, mut b) = tokio::io::duplex(1024);
+        let mut wire = framed(b"hello");
+        wire.extend(framed(b""));
+        wire.extend(framed(b"world!"));
+        a.write_all(&wire).await.unwrap();
+        let mut pending = Vec::new();
+        assert_eq!(read_raw_frame(&mut b, &mut pending, 64).await.unwrap(), b"hello");
+        assert!(pending.is_empty());
+        assert_eq!(read_raw_frame(&mut b, &mut pending, 64).await.unwrap(), b"");
+        assert_eq!(read_raw_frame(&mut b, &mut pending, 64).await.unwrap(), b"world!");
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn survives_cancellation_mid_frame() {
+        let (mut a, mut b) = tokio::io::duplex(1024);
+        let wire = framed(b"split across a cancellation");
+        let mut pending = Vec::new();
+        // Header plus half the body, then the read is cancelled waiting for more.
+        a.write_all(&wire[..10]).await.unwrap();
+        let r = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            read_raw_frame(&mut b, &mut pending, 64),
+        )
+        .await;
+        assert!(r.is_err(), "should still be waiting for the rest");
+        assert_eq!(pending, wire[..10]);
+        a.write_all(&wire[10..]).await.unwrap();
+        assert_eq!(
+            read_raw_frame(&mut b, &mut pending, 64).await.unwrap(),
+            b"split across a cancellation"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_and_reports_eof() {
+        let (mut a, mut b) = tokio::io::duplex(1024);
+        a.write_all(&framed(&[0u8; 65])).await.unwrap();
+        let mut pending = Vec::new();
+        assert!(read_raw_frame(&mut b, &mut pending, 64).await.is_err());
+        drop(a);
+        let (a2, mut b2) = tokio::io::duplex(16);
+        drop(a2);
+        let e = read_raw_frame(&mut b2, &mut pending, 64).await.unwrap_err();
+        assert_eq!(
+            e.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(std::io::ErrorKind::UnexpectedEof)
+        );
+    }
+}
+
 pub fn gen_ecdsa_keypair() -> (SecretKey, PublicKey) {
     let secret_key = SecretKey::random(&mut OsRng);
     let public_key = secret_key.public_key();

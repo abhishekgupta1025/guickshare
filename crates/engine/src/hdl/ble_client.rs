@@ -712,8 +712,9 @@ async fn bridge(mut stream: Stream, local: tokio::io::DuplexStream, mut leftover
                     if local_wr.write_all(&msg[3..]).await.is_err() {
                         break;
                     }
-                    // Acknowledge or the phone's sender stalls.
-                    if stream.write_all(&build_ack_frame(msg.len() - 3)).await.is_err() {
+                    // Ack the whole message (hash + entry), or the phone's
+                    // sender throttles; see l2cap::build_ack_frame.
+                    if stream.write_all(&build_ack_frame(msg.len())).await.is_err() {
                         break;
                     }
                 } else {
