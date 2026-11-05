@@ -16,7 +16,7 @@ COSMIC, rtw89 Wi-Fi+BT).
 | Tray accept on COSMIC, background mode, notifications | works |
 | Phone -> PC, 2 MB, no shared network (guest Wi-Fi), 2026-11-05 | request 0.6-1.0 s after connect; 12-26 s tap-to-done (was 69 s); swap to Wi-Fi 0.1-0.3 s |
 | PC -> phone, 2 MB, no shared network, phone in background, 2026-11-05 | 3/3 OK, 11-14 s incl. handshake (plus 17-52 s to discover the phone) |
-| PC -> phone, start to connected, phone idle 60 s, 2026-11-06 | 3.6-9.5 s (was 8.4-15.6 s), 3/3 OK |
+| PC -> phone, start to connected, phone idle 60 s, 2026-11-06 | 3.0-4.0 s with 4 nudge instances (was 8.4-15.6 s), 7/7 OK |
 | Phone -> PC, 64 KB, BLE only (`GUICKSHARE_NO_BWU=1`) | 2.4 s, ~27 KB/s over L2CAP |
 
 ## Hard-won protocol facts (from the phone's own logcat)
@@ -93,10 +93,12 @@ COSMIC, rtw89 Wi-Fi+BT).
      in `SCAN_MODE_AMBIENT_DISCOVERY` (very low duty cycle); once caught it
      switches to MIDGROUND/EVERYONE within ~40 ms. Our nudge goes out every
      1.28 s (BlueZ default). Asking for 100-150 ms is accepted and silently
-     ignored unless bluetoothd runs with `Experimental = true`. Next: try
-     several identical nudge instances (the adapter has 14) for a faster
-     effective rate without Experimental; find what makes the rare 18-50 s
-     cases.
+     ignored unless bluetoothd runs with `Experimental = true`. We now
+     register 4 identical nudge instances, staggered across the interval.
+     A/B, 6 cold runs each: catch 0-0.7 s (mean 0.3) vs 0.1-3.0 s (mean
+     1.1) with one; start to connected 3.0-4.0 s vs 2.7-10.0 s. Not yet
+     seen with 4 instances: the rare 18-50 s catches (cause unknown, maybe
+     a deeper phone idle state).
    - Discovery now reads a new header advert as soon as it's seen (was:
      after the 3 s scan window), and keeps that GATT link for the send to
      reuse (was: a 2.5 s disconnect plus ~0.9 s reconnect). Unused links are
