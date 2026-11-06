@@ -508,7 +508,25 @@ impl QuickShareApp {
         out
     }
 
-    fn add_outgoing(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+    /// Files handed over by a later launch (`guickshare file.png`, "Open
+    /// with"): bring the window forward and queue them to send.
+    pub fn watch_handoffs(&mut self, rx: async_channel::Receiver<Vec<PathBuf>>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            while let Ok(files) = rx.recv().await {
+                show_window(&this, cx);
+                let alive = this.update(cx, |this, cx| {
+                    this.add_outgoing(files);
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn add_outgoing(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         let was_empty = self.outgoing.is_empty();
         self.skipped_empty.clear();
         for p in paths {

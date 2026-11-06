@@ -198,8 +198,15 @@ notification). Not real: STAB-03 (exit runs after stop() and settings
 save on change), SEC-05 (Bluetooth services and send discovery are
 gated on Bluetooth already being on), DEP-02 (dirs and directories
 share dirs-sys), PERF-05 (negligible).
-Feature gaps worth doing with packaging: CLI file arguments, `%F` and
-MimeType in the .desktop file, a single instance.
+Desktop integration (done 2026-11-06, `crates/app/src/instance.rs`): one
+instance per user via `$XDG_RUNTIME_DIR/guickshare.sock`; a second launch
+hands its files over (NUL-separated paths) and exits, and the running one
+raises its window and queues them. `guickshare file...` works (file://
+URIs too), and the .desktop file has `Exec=guickshare %F` and common
+MimeTypes, so it appears under "Open with". Side effect: for a type with no
+other handler (e.g. .apk), GuickShare can become the default opener.
+Tested: hand-off, stale socket after kill -9, file argument at startup,
+plain re-launch raising the window.
 
 ## Testing toolkit
 

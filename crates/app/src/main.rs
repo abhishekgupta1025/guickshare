@@ -1,5 +1,6 @@
 mod bridge;
 mod firewall;
+mod instance;
 mod notifier;
 mod tray;
 mod settings;
@@ -50,6 +51,14 @@ fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
 fn main() {
     let _log_guard = init_logging();
 
+    // One instance per user: a second launch hands its files over and exits
+    // before starting another engine.
+    let files = instance::files_from_args();
+    let handoffs = match instance::claim(&files) {
+        instance::Launch::Secondary => return,
+        instance::Launch::Primary(rx) => rx,
+    };
+
     let settings = settings::Settings::load();
     rqs_lib::hdl::route::set_connection_preference(settings.connection.to_engine());
     let (engine, events) = bridge::start(bridge::EngineConfig {
@@ -67,6 +76,10 @@ fn main() {
         // keeps receiving in the background.
         let app = cx.new(|cx| ui::QuickShareApp::new(engine, events, settings, cx));
         cx.set_global(ui::AppState(app.clone()));
+        app.update(cx, |a, cx| {
+            a.watch_handoffs(handoffs, cx);
+            a.add_outgoing(files);
+        });
         ui::open_main_window(app, cx);
     });
 }
