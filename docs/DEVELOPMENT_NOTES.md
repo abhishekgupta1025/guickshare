@@ -139,13 +139,14 @@ COSMIC, rtw89 Wi-Fi+BT).
    it waited, the hotspot start slipped by ~6.6 s.
    What's left is the phone joining our hotspot: 6-9 s typically, 0.3-27.6 s
    seen (its own `outgoing WIFI_HOTSPOT upgrade latency` log line).
-   **Next: try hosting on 5 GHz.** The hotspot is 2.4 GHz (`band bg` in
-   hotspot.rs), the same band as Bluetooth, on a Wi-Fi+BT combo chip
-   (rtw89 8852AE). Slow joins coincide with `rtw89: timed out to flush
-   queues`, and once (2026-11-06) the BLE link dropped with `Instant
-   Passed (0x28)` 11 s after the hotspot came up, failing the transfer.
-   The IN regdomain allows AP on 5150-5250 and 5725-5875 MHz here, without
-   no-IR.
+   **Hotspot now on 5 GHz** (channel 36, 5180 MHz) with 2.4 GHz as
+   fallback. Reason: 2.4 GHz shares the band with Bluetooth on this combo
+   chip (rtw89 8852AE). Slow joins had coincided with `rtw89: timed out to
+   flush queues`, and once the BLE link dropped with `Instant Passed
+   (0x28)` 11 s after a 2.4 GHz hotspot came up. A/B, 4 runs each: no
+   difference measured. Both bands joined in ~4.4 s and finished 2 MB in
+   ~9-11 s, and the earlier slow joins and drops didn't recur on either
+   band, so whether 5 GHz prevents them is still open.
 6. The PC -> phone L2CAP client path (`ble_client.rs`) now also sends the
    socket DISCONNECTION on the swap. The phone chose GATT in every PC ->
    phone run so far, so that path is untested.
@@ -179,8 +180,24 @@ missing download folder (STAB-04), pasted-text cache files (SEC-01), and
 unbounded GATT weave reassembly (PROT-12/SEC-06). Judged wrong or
 overstated: PROT-01 (mDNS does register at startup), DIFF-01 (the held
 Accept window), SEC-02 (ufw's before.rules already allow mDNS), STAB-02
-(the UI does get StartFailed), PROT-10/11 (no observed effect). Not yet
-checked: PROT-04, 06-09, STAB-03/05/06, SEC-04/05, PERF-*, DEP-*.
+(the UI does get StartFailed), PROT-10/11 (no observed effect).
+Second pass (commit "Audit fixes, second pass"): fixed PROT-04 (a send
+failing in its first state never reported, so the send button stayed
+locked), PROT-07 (unbounded TCP probe in mDNS discovery; on client-
+isolating networks it stalled discovery ~2 min), PROT-08 (Wi-Fi
+credentials now decoded as the WifiCredentials protobuf, with a test),
+STAB-05 (file data before acceptance panicked; now refused), STAB-06
+(a poisoned download-folder lock keeps the user's folder), SEC-04
+(refuse with NotEnoughSpace when the files plus 64 MB won't fit) and
+DEP-01 (sys_metrics git dependency replaced by gethostname).
+Real but left: PROT-06 (no socket reads while sending file data, so a
+phone cancel shows as a disconnect), PROT-09 (devices are merged by name,
+by design: no stable identity), PERF-01/02/04 (allocations and sync
+writes: profile first), PERF-03 (a thread waits per consent
+notification). Not real: STAB-03 (exit runs after stop() and settings
+save on change), SEC-05 (Bluetooth services and send discovery are
+gated on Bluetooth already being on), DEP-02 (dirs and directories
+share dirs-sys), PERF-05 (negligible).
 Feature gaps worth doing with packaging: CLI file arguments, `%F` and
 MimeType in the .desktop file, a single instance.
 
