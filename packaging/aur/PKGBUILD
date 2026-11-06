@@ -1,0 +1,70 @@
+# Maintainer: Abhishek Gupta <143125197+abhishekgupta1025@users.noreply.github.com>
+pkgname=guickshare-git
+_pkgname=guickshare
+pkgver=r0
+pkgrel=1
+pkgdesc="Quick Share-compatible file sharing with Android phones over Wi-Fi or Bluetooth"
+arch=('x86_64' 'aarch64')
+url="https://github.com/abhishekgupta1025/guickshare"
+license=('GPL-3.0-only')
+depends=(
+  'bluez'            # bluetoothd: BLE discovery and no-network transfers
+  'dbus'
+  'fontconfig'
+  'freetype2'
+  'gcc-libs'
+  'glibc'
+  'iw'               # reads the hotspot's channel
+  'libxcb'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'networkmanager'   # nmcli: hosting or joining the transfer hotspot
+  'systemd-libs'
+  'vulkan-icd-loader'
+  'wayland'
+)
+makedepends=('cargo' 'git' 'protobuf')
+optdepends=(
+  'ufw: firewall rules added from the app'
+  'firewalld: firewall rules added from the app'
+)
+provides=("$_pkgname")
+conflicts=("$_pkgname")
+# makepkg's LTO turns wayland-sys's C shim into LTO bitcode the Rust link
+# can't use ("undefined reference to wl_log_trampoline_to_rust_client");
+# Cargo's release profile does its own LTO.
+options=('!lto')
+source=("$_pkgname::git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$_pkgname"
+  printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p guickshare
+}
+
+check() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo test --frozen --workspace
+}
+
+package() {
+  cd "$_pkgname"
+  install -Dm755 target/release/guickshare "$pkgdir/usr/bin/guickshare"
+  install -Dm644 packaging/guickshare.desktop "$pkgdir/usr/share/applications/guickshare.desktop"
+  install -Dm644 packaging/icons/guickshare.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/guickshare.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
