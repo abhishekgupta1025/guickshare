@@ -169,10 +169,21 @@ COSMIC, rtw89 Wi-Fi+BT).
 10. Private security reports (path traversal) to RQuickShare, Packet,
    open-quickshare, before making this repo public.
 11. Packaging: AUR PKGBUILD, app icon, autostart; GitHub Actions CI.
-12. **Frontend redesign: take design inspiration from the Sonora music
-   player** (the user's chosen reference for the look and feel of the UI).
-   Study its layout, visual style and interactions before reworking the GPUI
-   views. Take inspiration only; don't copy its assets or branding.
+12. Done 2026-11-06: **frontend redesign after the Sonora music player**
+   (nolight132/sonora, also GPUI; ideas only, no assets). `ui/mod.rs` holds
+   state, `ui/view.rs` the layout, `ui/style.rs` the look. Sidebar (Send /
+   Activity / Settings, "This PC" card with the Visible switch; icons only
+   below 760 px), a page with a gradient tile header and pill buttons, an
+   Activity panel on the right from 1000 px (sections Needs you / In
+   progress / Recent; hideable), and a status bar along the bottom (a
+   pending request with Accept/Decline, else the running transfer's
+   progress, else ready/hidden). Accent: teal from the app icon over the
+   stock neutral palette. Lucide icons replace the emoji. Inter is used
+   when installed: GPUI draws the system font (Adwaita Sans) at one weight
+   only, so headings came out flat. The device name now applies when you
+   leave Settings (there's no Done button any more). Checked headless in
+   light/dark at 640, 900 and 1280 px wide; not yet looked at by the user
+   on the real desktop, nor the status bar during a real transfer.
 13. Housekeeping: test files on the phone and PC were deleted on
    2026-11-05. Only `*.bin` test files go; the phone's `Quick Share/` folder
    also holds the user's own photos and videos.
@@ -252,6 +263,12 @@ plain re-launch raising the window.
 - Before trusting timings, check the phone isn't in slow mode: the first
   handshake frames should arrive milliseconds apart, not 2 s apart. If they
   don't, `adb shell am force-stop com.google.android.gms`.
+- UI screenshots without touching the desktop: `~/.tools/qs-ui-shot.sh
+  out.png dark|light [WxH] [files…]` runs the app in a private headless
+  `cage` display (own XDG dirs, visibility off, no session D-Bus) and
+  `grim`s only that. `QS_DEMO=1|settings|activity` fills in sample
+  transfers and devices (debug builds, `GUICKSHARE_DEMO`). Needs `cage`
+  and `wlr-randr`.
 - Helper scripts (outside the repo): `~/.tools/qs-phone-send.sh <media id>`
   (phone -> PC over adb), `~/.tools/qs-run-variant.sh "<ENV=..>" <id>`
   (restart the app with env, run and print a summary line),
