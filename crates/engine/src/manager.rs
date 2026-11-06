@@ -374,10 +374,9 @@ impl Outgoing {
                         match e.downcast_ref() {
                             Some(AppError::NotAnError) => break,
                             None => {
-                                if or.state.state == TransferState::Initial {
-                                    break;
-                                }
-
+                                // Report a failure in every state, Initial
+                                // included: the UI keeps its send button
+                                // locked until it hears about this transfer.
                                 if or.state.state != TransferState::Finished && or.state.state != TransferState::Cancelled {
                                     let _ = self.sender.clone().send(ChannelMessage {
                                         id: report_id.clone(),

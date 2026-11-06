@@ -50,7 +50,7 @@ pub mod location_nearby_connections {
 
 static CUSTOM_DOWNLOAD: Lazy<RwLock<Option<PathBuf>>> = Lazy::new(|| RwLock::new(None));
 static DEVICE_NAME: Lazy<RwLock<String>> =
-    Lazy::new(|| RwLock::new(sys_metrics::host::get_hostname().unwrap_or("Unknown device".into())));
+    Lazy::new(|| RwLock::new(utils::hostname().unwrap_or_else(|| "Unknown device".into())));
 
 #[derive(Debug)]
 pub struct RQS {
@@ -82,7 +82,7 @@ impl Default for RQS {
             Visibility::Visible,
             None,
             None,
-            Some(sys_metrics::host::get_hostname().unwrap_or("Unknown device".into())),
+            Some(utils::hostname().unwrap_or_else(|| "Unknown device".into())),
         )
     }
 }

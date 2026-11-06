@@ -93,7 +93,17 @@ impl MDnsDiscovery {
 
                                     let ip_port = format!("{ip}:{port}");
                                     let fullname = info.get_fullname().to_string();
-                                    if TcpStream::connect(&ip_port).await.is_ok() {
+                                    // Bounded: on a network that silently drops
+                                    // phone-to-PC traffic (guest Wi-Fi), an
+                                    // unbounded connect hung this loop for the
+                                    // OS timeout (~2 min), stalling discovery.
+                                    let reachable = tokio::time::timeout(
+                                        std::time::Duration::from_secs(2),
+                                        TcpStream::connect(&ip_port),
+                                    )
+                                    .await
+                                    .is_ok_and(|r| r.is_ok());
+                                    if reachable {
                                         let ei = EndpointInfo {
                                             fullname: fullname.clone(),
                                             id: ip_port,

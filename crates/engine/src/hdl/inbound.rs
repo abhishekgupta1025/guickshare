@@ -74,6 +74,27 @@ mod dest_name_tests {
     }
 }
 
+#[cfg(test)]
+mod wifi_credentials_tests {
+    use prost::Message;
+
+    #[test]
+    fn decodes_the_password_field() {
+        // `0A <len> <password> 10 <hidden>`, as phones send it.
+        let mut bytes = vec![0x0a, 8];
+        bytes.extend_from_slice(b"pa55word");
+        bytes.extend_from_slice(&[0x10, 0x01]);
+        let c = crate::sharing_nearby::WifiCredentials::decode(bytes.as_slice()).unwrap();
+        assert_eq!(c.password.as_deref(), Some("pa55word"));
+        assert_eq!(c.hidden_ssid, Some(true));
+        // Field order and the trailing flag don't matter to a real decoder.
+        let mut swapped = vec![0x10, 0x00, 0x0a, 3];
+        swapped.extend_from_slice(b"abc");
+        let c = crate::sharing_nearby::WifiCredentials::decode(swapped.as_slice()).unwrap();
+        assert_eq!(c.password.as_deref(), Some("abc"));
+    }
+}
+
 /// Reduce a peer-supplied file name to a single, harmless path component.
 ///
 /// The name comes straight off the wire from an untrusted device. Without this,
@@ -597,6 +618,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                         TransferAction::ConsentAccept => {
                             if self.consent_given {
                                 return Ok(());
+                            }
+                            // Refuse up front, with the protocol's own answer,
+                            // rather than fail partway once the disk fills.
+                            if let Some((need, free)) = self.space_shortfall() {
+                                warn!("Not enough space: {need} bytes needed, {free} free; refusing");
+                                self.update_state(|e| e.state = TransferState::Rejected, true).await;
+                                self.reject_transfer(Some(
+                                    sharing_nearby::connection_response_frame::Status::NotEnoughSpace,
+                                ))
+                                .await?;
+                                return Err(anyhow!(crate::errors::AppError::NotAnError));
                             }
                             self.accept_transfer().await?;
                         }
@@ -1180,47 +1212,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                                     // FIXME: ChannelMessage's structure needs to be redone as well
                                     // It needs to have TextPayloadInfo instead of TextPayloadType
                                     TextPayloadInfo::Wifi((_, ssid, security_type)) => {
-                                        // ~~Payload seems to be within two DLE (0x10) characters
-                                        // At least for WpaPsk, not sure about Wep~~
-                                        //
-                                        // Nope, that's wrong, my Wi-Fi password just happened to have 16 characters
-                                        // which tripped up the previous logic.
-                                        //
-                                        // So, the password seems to start with 0x0A followed by a byte indicating
-                                        // the password or payload length. And, the payload ends with 0x10 0x??
-                                        // The last byte is sometimes 00 and other times 01
-                                        fn parse_password_payload(
-                                            buffer: &mut Vec<u8>,
-                                        ) -> anyhow::Result<String>
-                                        {
-                                            if buffer.len() < 4 {
-                                                anyhow::bail!("Buffer too short ({buffer:?})");
-                                            }
-
-                                            if buffer[(buffer.len() - 1) - 1] != 0x10 {
-                                                anyhow::bail!(
-                                                    "Buffer ({buffer:?}) doesn't ends with 0x10 0x?? as expected"
-                                                );
-                                            }
-
-                                            let len = *buffer
-                                                .get(1)
-                                                .expect("Validated for minimum length of 4")
-                                                as usize;
-
-                                            let payload_buffer = buffer.get(2..2 + len).with_context(||anyhow!( "Buffer too short ({buffer:?}) can't retrieve payload of length {len}"))?;
-
-                                            Ok(String::from_utf8(payload_buffer.to_owned())?)
-                                        }
-
                                         let payload = match security_type {
                                             kind @ SecurityType::UnknownSecurityType => {
                                                 kind.as_str_name().into()
                                             }
                                             SecurityType::Open => "".into(),
                                             SecurityType::WpaPsk | SecurityType::Wep => {
-                                                parse_password_payload(buffer)
-                                                    .inspect_err(|err| error!("{err:#}"))
+                                                // The payload is a WifiCredentials
+                                                // message; decode it properly rather
+                                                // than slicing bytes by position.
+                                                sharing_nearby::WifiCredentials::decode(buffer.as_slice())
+                                                    .inspect_err(|err| error!("bad Wi-Fi credentials payload: {err}"))
+                                                    .ok()
+                                                    .and_then(|c| c.password)
                                                     .unwrap_or_default()
                                             }
                                         };
@@ -1287,11 +1291,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                         }
 
                         if !chunk.body().is_empty() {
-                            file_internal
-                                .file
-                                .as_ref()
-                                .unwrap()
-                                .write_all_at(chunk.body(), current_offset as u64)?;
+                            // No open file means data arrived before the user
+                            // accepted: refuse it rather than panic.
+                            let Some(file) = file_internal.file.as_ref() else {
+                                return Err(anyhow!("file data received before the transfer was accepted"));
+                            };
+                            file.write_all_at(chunk.body(), current_offset as u64)?;
                             file_internal.bytes_transferred += chunk_size as i64;
 
                             self.update_state(
@@ -1830,6 +1835,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             return Ok(());
         }
         self.send_accept_response().await
+    }
+
+    /// `(needed, free)` bytes when the incoming files won't fit on the disk
+    /// that holds the download folder (with 64 MB to spare).
+    fn space_shortfall(&self) -> Option<(u64, u64)> {
+        const SPARE: u64 = 64 * 1024 * 1024;
+        let need = self.state.transfer_metadata.as_ref().map_or(0, |m| m.total_bytes);
+        if need == 0 {
+            return None;
+        }
+        // The nearest existing ancestor of the download folder: it may not
+        // exist yet.
+        let mut dir = self.state.transferred_files.values().next()?.file_url.parent()?.to_path_buf();
+        while !dir.exists() {
+            dir = dir.parent()?.to_path_buf();
+        }
+        let free = crate::utils::free_bytes(&dir)?;
+        (need.saturating_add(SPARE) > free).then_some((need, free))
     }
 
     /// A Wi-Fi upgrade is still to come for this session.

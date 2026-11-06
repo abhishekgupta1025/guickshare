@@ -277,41 +277,35 @@ pub async fn start_hotspot() -> Result<HotspotGuard, anyhow::Error> {
         (format!("DIRECT-{suffix}-guickshare"), password)
     };
 
-    // Drop any stale instance, then define and bring up the hotspot. 2.4GHz
-    // for reach and because every client supports it.
-    let _ = nmcli(&["connection", "delete", CON_NAME]).await;
-    nmcli(&[
-        "connection", "add", "save", "no",
-        "type", "wifi", "ifname", &ifname, "con-name", CON_NAME,
-        "autoconnect", "no", "ssid", &ssid,
-        "802-11-wireless.mode", "ap", "802-11-wireless.band", "bg",
-        "ipv4.method", "shared", "ipv6.method", "disabled",
-        "wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.proto", "rsn",
-        "wifi-sec.pairwise", "ccmp", "wifi-sec.group", "ccmp",
-        "wifi-sec.psk-flags", "2",
-    ])
-    .await?;
-    let guard = HotspotGuard {
-        ssid: ssid.clone(),
-        password: password.clone(),
-        gateway: Ipv4Addr::UNSPECIFIED,
-        frequency: 2437,
-    };
-    {
-        let secret = SecretFile::new(&password)?;
-        nmcli(&["--wait", "20", "connection", "up", "id", CON_NAME, "passwd-file", secret.path()])
-            .await?;
+    // 5 GHz first: 2.4 GHz shares the band with Bluetooth, and on a combined
+    // Wi-Fi + Bluetooth chip (rtw89 here) that slowed phones joining (up to
+    // 27 s) and once dropped the BLE link mid-upgrade. Channel 36 is a
+    // non-DFS channel allowed for hotspots in most regions. 2.4 GHz is the
+    // fallback if the card or regulatory domain won't host on 5 GHz.
+    // A/B on an S22 Ultra (4 runs each, 2026-11-06): both bands joined in
+    // ~4.4 s and finished 2 MB in ~10 s; 5 GHz keeps hotspot traffic out of
+    // Bluetooth's band.
+    let plan: &[(&str, Option<&str>)] = &[("a", Some("36")), ("bg", None)];
+    let mut last_err = None;
+    let mut up = None;
+    for (band, channel) in plan {
+        match bring_up(&ifname, &ssid, &password, band, *channel).await {
+            Ok(r) => {
+                up = Some(r);
+                break;
+            }
+            Err(e) => {
+                warn!("Hotspot: couldn't host on band '{band}': {e}");
+                last_err = Some(e);
+            }
+        }
     }
-
-    // Our address on the hotspot (the DHCP gateway) appears once activation
-    // completes.
-    let Some(gateway) = wait_for_ipv4(&ifname, 20, 300).await else {
-        drop(guard);
-        anyhow::bail!("hotspot came up without an IPv4 gateway");
+    let Some((guard, gateway)) = up else {
+        return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no hotspot band to try")));
     };
 
     // Operating frequency (MHz) for the credentials; best-effort.
-    let mut frequency = 2437;
+    let mut frequency = guard.frequency;
     if let Ok(o) = Command::new("iw").args(["dev", &ifname, "info"]).output().await {
         let s = String::from_utf8_lossy(&o.stdout).into_owned();
         if let Some(pos) = s.find(" MHz") {
@@ -330,4 +324,49 @@ pub async fn start_hotspot() -> Result<HotspotGuard, anyhow::Error> {
     guard.gateway = gateway;
     guard.frequency = frequency;
     Ok(guard)
+}
+
+/// Defines and activates the hotspot on one band, returning its guard and
+/// our gateway address. On failure the guard's drop removes the definition.
+async fn bring_up(
+    ifname: &str,
+    ssid: &str,
+    password: &str,
+    band: &str,
+    channel: Option<&str>,
+) -> Result<(HotspotGuard, Ipv4Addr), anyhow::Error> {
+    // Drop any stale instance, then define and bring up the hotspot.
+    let _ = nmcli(&["connection", "delete", CON_NAME]).await;
+    let mut args = vec![
+        "connection", "add", "save", "no",
+        "type", "wifi", "ifname", ifname, "con-name", CON_NAME,
+        "autoconnect", "no", "ssid", ssid,
+        "802-11-wireless.mode", "ap", "802-11-wireless.band", band,
+        "ipv4.method", "shared", "ipv6.method", "disabled",
+        "wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.proto", "rsn",
+        "wifi-sec.pairwise", "ccmp", "wifi-sec.group", "ccmp",
+        "wifi-sec.psk-flags", "2",
+    ];
+    if let Some(ch) = channel {
+        args.extend(["802-11-wireless.channel", ch]);
+    }
+    nmcli(&args).await?;
+    let guard = HotspotGuard {
+        ssid: ssid.to_string(),
+        password: password.to_string(),
+        gateway: Ipv4Addr::UNSPECIFIED,
+        frequency: if band == "a" { 5180 } else { 2437 },
+    };
+    {
+        let secret = SecretFile::new(password)?;
+        nmcli(&["--wait", "20", "connection", "up", "id", CON_NAME, "passwd-file", secret.path()])
+            .await?;
+    }
+    // Our address on the hotspot (the DHCP gateway) appears once activation
+    // completes.
+    let Some(gateway) = wait_for_ipv4(ifname, 20, 300).await else {
+        drop(guard);
+        anyhow::bail!("hotspot came up without an IPv4 gateway");
+    };
+    Ok((guard, gateway))
 }

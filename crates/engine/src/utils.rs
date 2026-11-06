@@ -309,17 +309,35 @@ pub fn gen_random(size: usize) -> Vec<u8> {
     data
 }
 
+/// This machine's hostname (`gethostname(2)`).
+pub fn hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is writable for its full length.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let name = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Bytes available to this user on the filesystem holding `path`.
+pub fn free_bytes(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid NUL-terminated path and `st` a writable statvfs.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+
 pub fn get_download_dir() -> PathBuf {
-    let cdown = CUSTOM_DOWNLOAD.read();
-    match cdown {
-        Ok(mg) => {
-            if mg.is_some() {
-                return mg.as_ref().unwrap().to_path_buf();
-            }
-        }
-        Err(_) => {
-            // TODO
-        }
+    // A poisoned lock still holds the user's choice; use it.
+    let custom = CUSTOM_DOWNLOAD.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(dir) = custom {
+        return dir;
     }
 
     if let Some(user_dirs) = directories::UserDirs::new() {
@@ -417,5 +435,15 @@ mod tests {
 
         assert_eq!(parse_info.1.as_deref(), Some(device_name));
         assert_eq!(parse_info.0, device_type);
+    }
+}
+
+#[cfg(test)]
+mod free_bytes_tests {
+    #[test]
+    fn reports_space_for_real_paths_only() {
+        let free = super::free_bytes(&std::env::temp_dir()).expect("statvfs on the temp dir");
+        assert!(free > 0);
+        assert!(super::free_bytes(std::path::Path::new("/definitely/not/here")).is_none());
     }
 }

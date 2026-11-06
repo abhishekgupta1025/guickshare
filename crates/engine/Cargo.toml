@@ -13,6 +13,7 @@ bluer = { version = "0.17", features = ["bluetoothd", "l2cap"], optional = true 
 dbus = { version = "0.9", features = ["vendored"] }
 
 [dependencies]
+libc = "0.2"
 anyhow = "1.0"
 base64 = "0.22"
 bytes = "1.10"
@@ -33,7 +34,6 @@ prost = "0.13"
 rand = "0.9"
 serde = { version = "1.0", features = ["derive"] }
 sha2 = "0.10"
-sys_metrics = { git = "https://github.com/Martichou/sys_metrics" }
 tokio = { version = "1.43", features = [
     "macros",
     "rt",
