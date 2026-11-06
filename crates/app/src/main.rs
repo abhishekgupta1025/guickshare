@@ -1,4 +1,5 @@
 mod bridge;
+mod autostart;
 mod firewall;
 mod instance;
 mod notifier;
@@ -76,10 +77,16 @@ fn main() {
         // keeps receiving in the background.
         let app = cx.new(|cx| ui::QuickShareApp::new(engine, events, settings, cx));
         cx.set_global(ui::AppState(app.clone()));
-        app.update(cx, |a, cx| {
+        let has_files = !files.is_empty();
+        let tray = app.update(cx, |a, cx| {
             a.watch_handoffs(handoffs, cx);
             a.add_outgoing(files);
+            a.has_tray()
         });
-        ui::open_main_window(app, cx);
+        // Started at login: stay in the tray. Without a tray there'd be no
+        // way back to the app, so open the window anyway.
+        if !(autostart::launched_in_background() && tray && !has_files) {
+            ui::open_main_window(app, cx);
+        }
     });
 }

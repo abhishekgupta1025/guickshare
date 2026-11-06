@@ -55,7 +55,14 @@ impl ksni::Tray for GuickTray {
         "GuickShare".into()
     }
     fn icon_name(&self) -> String {
-        "folder-remote".into()
+        // Our own icon once installed (package or `make install`-style copy),
+        // a stock one otherwise.
+        let installed = ["/usr/share", "/usr/local/share"]
+            .iter()
+            .map(std::path::PathBuf::from)
+            .chain(dirs::data_dir())
+            .any(|d| d.join("icons/hicolor/scalable/apps/guickshare.svg").exists());
+        if installed { "guickshare".into() } else { "folder-remote".into() }
     }
     fn attention_icon_name(&self) -> String {
         "dialog-information".into()

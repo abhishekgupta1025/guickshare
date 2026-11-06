@@ -526,6 +526,10 @@ impl QuickShareApp {
         .detach();
     }
 
+    pub fn has_tray(&self) -> bool {
+        self.tray.is_some()
+    }
+
     pub fn add_outgoing(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         let was_empty = self.outgoing.is_empty();
         self.skipped_empty.clear();
@@ -1844,6 +1848,18 @@ impl QuickShareApp {
                             "No system tray is available, so closing the window quits GuickShare."
                         },
                     ))
+                    .child(
+                        Switch::new("start-at-login")
+                            .label("Start at login, in the tray")
+                            .checked(crate::autostart::is_enabled())
+                            .disabled(self.tray.is_none())
+                            .on_change(cx.listener(|_, v: &bool, _, cx| {
+                                if let Err(e) = crate::autostart::set_enabled(*v) {
+                                    tracing::warn!("autostart: {e}");
+                                }
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         Switch::new("background-on-close")
                             .label("Keep running in the tray when closed")
