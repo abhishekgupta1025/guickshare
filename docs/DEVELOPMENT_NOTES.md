@@ -169,10 +169,11 @@ COSMIC, rtw89 Wi-Fi+BT).
 10. Private security reports (path traversal) to RQuickShare, Packet,
    open-quickshare, before making this repo public.
 11. Packaging: AUR PKGBUILD, app icon, autostart; GitHub Actions CI.
-12. **Frontend redesign: take design inspiration from the Sonora music
-   player** (the user's chosen reference for the look and feel of the UI).
-   Study its layout, visual style and interactions before reworking the GPUI
-   views. Take inspiration only; don't copy its assets or branding.
+12. Tried and dropped 2026-11-06: a redesign after the Sonora music player
+   (sidebar, gradient header tile, activity side panel, bottom status bar,
+   teal accent; commit 4fa9880, reverted in 46eb1e5). The user
+   preferred the original single-column design, so it stays. Don't redo
+   this without being asked.
 13. Housekeeping: test files on the phone and PC were deleted on
    2026-11-05. Only `*.bin` test files go; the phone's `Quick Share/` folder
    also holds the user's own photos and videos.
