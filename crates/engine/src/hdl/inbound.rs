@@ -1181,6 +1181,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                                     == payload_id
                             {
                                 info!("Transfer finished");
+                                if let Some(m) = self.state.wifi_meter.take() {
+                                    m.report("Receive", self.state.transfer_metadata.as_ref().map_or(0, |t| t.ack_bytes));
+                                }
 
                                 match self.state.text_payload.clone().unwrap() {
                                     TextPayloadInfo::Url(_) => {
@@ -1312,6 +1315,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                             self.state.transferred_files.remove(&payload_id);
                             if self.state.transferred_files.is_empty() {
                                 info!("Transfer finished");
+                                if let Some(m) = self.state.wifi_meter.take() {
+                                    m.report("Receive", self.state.transfer_metadata.as_ref().map_or(0, |t| t.ack_bytes));
+                                }
                                 self.update_state(
                                     |e| {
                                         e.state = TransferState::Finished;
@@ -2512,6 +2518,9 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         self.socket = crate::hdl::MigratableStream::Tcp(tcp);
         self.upgraded = true;
         info!("BWU: upgraded to Wi-Fi-LAN; payload continues over TCP");
+        self.state.wifi_meter = Some(crate::utils::ThroughputMeter::start(
+            self.state.transfer_metadata.as_ref().map_or(0, |m| m.ack_bytes),
+        ));
         crate::hdl::route::record_lan_success();
         self.state.medium = Some(crate::hdl::info::TransferMedium::WifiLan);
         // Announce ourselves on the new channel (both sides restart keep-alives
@@ -2660,6 +2669,9 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         self.socket = crate::hdl::MigratableStream::Tcp(tcp);
         self.upgraded = true;
         info!("BWU: upgraded to our hosted hotspot; payload continues over TCP");
+        self.state.wifi_meter = Some(crate::utils::ThroughputMeter::start(
+            self.state.transfer_metadata.as_ref().map_or(0, |m| m.ack_bytes),
+        ));
         self.state.medium = Some(crate::hdl::info::TransferMedium::HostedHotspot);
         // Announce ourselves on the new channel (both sides restart keep-alives
         // after a channel switch); also un-sticks a sender waiting to see the

@@ -154,7 +154,16 @@ COSMIC, rtw89 Wi-Fi+BT).
    "Discovering", kernel `Opcode 0x2039 failed`, adverts fail to register);
    `btmgmt power off/on` fixes it. Seen again 2026-11-05 after ~15 app
    restarts in an hour. Watch in normal use.
-8. Speed: LAN 6.9 MB/s vs ~11 MB/s raw; profile crypto and write path.
+8. Speed (2026-11-06): each transfer now logs its Wi-Fi throughput and the
+   process CPU it used ("Receive/Send: N MB over Wi-Fi in Ts = X MB/s;
+   process CPU ..."). On our hotspot the CPU was never the limit (11-52%
+   of one core). The limit was NetworkManager's "auto" channel width,
+   which picks 20 MHz: ~200-270 Mbit/s links, 9-13 MB/s. The hotspot now
+   asks for 80 MHz first (`802-11-wireless.channel-width 80mhz`, NM 1.50+),
+   falling back to auto width, then 2.4 GHz: 300 MB phone -> PC 48.2 MB/s,
+   PC -> phone 44.6 MB/s, links 650-1134 Mbit/s (S22 Ultra, rtw89).
+   Still to check: same-network (LAN) speed, last measured 6.9 MB/s; it
+   needs a network that doesn't isolate clients (not the guest Wi-Fi).
 9. Hotspot while staying online: use hostapd on a virtual AP interface like
    the user's `qs-hotspot` script instead of NetworkManager on wlan0.
 10. Private security reports (path traversal) to RQuickShare, Packet,
@@ -222,6 +231,11 @@ plain re-launch raising the window.
   then tap the PC's tile (bounds from `uiautomator dump`). Add the phone's
   name to `trusted_devices` for auto-accept. Run hotspot tests inside one
   local command: hosting takes wlan0 off the normal network.
+- Heavy builds: never in /tmp (RAM); run them via `~/.tools/safe-build.sh`
+  (memory-capped, low priority, 4 jobs). An unbounded makepkg build in /tmp
+  froze the PC once (2026-11-06).
+- Link rate during a hotspot transfer: `iw dev wlan0 info` (channel width)
+  and `iw dev wlan0 station dump` (rx/tx bitrate).
 - `btmon -w file`, then `btmon -r file -t`: L2CAP SDUs show PACKET_ACK
   values, connection parameters and credits.
 - Setting up a hands-off session (all of it was undone on 2026-11-05):

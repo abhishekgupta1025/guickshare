@@ -1515,6 +1515,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         }
         if self.socket.upgrade_to_tcp(tcp) {
             info!("BWU(send): upgraded to Wi-Fi ({medium:?}); payload continues over TCP");
+            self.state.wifi_meter = Some(crate::utils::ThroughputMeter::start(
+                self.state.transfer_metadata.as_ref().map_or(0, |m| m.ack_bytes),
+            ));
             self.state.medium = Some(medium);
             Ok(true)
         } else {
@@ -1688,6 +1691,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         if self.socket.upgrade_to_tcp(tcp) {
             self.hotspot_guard = Some(guard);
             info!("BWU(send): upgraded to our hosted Wi-Fi; payload continues over TCP");
+            self.state.wifi_meter = Some(crate::utils::ThroughputMeter::start(
+                self.state.transfer_metadata.as_ref().map_or(0, |m| m.ack_bytes),
+            ));
             self.state.medium = Some(crate::hdl::info::TransferMedium::HostedHotspot);
             Ok(true)
         } else {
@@ -1782,6 +1788,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                         Some(i) => i,
                         None => {
                             info!("All files have been transferred");
+                            if let Some(m) = self.state.wifi_meter.take() {
+                                m.report("Send", self.state.transfer_metadata.as_ref().map_or(0, |t| t.ack_bytes));
+                            }
                             // Let the RECEIVER hang up first. Windows finalizes the share
                             // after the payload completes, and a DISCONNECTION frame from
                             // us in that window makes it abort with "Can't complete

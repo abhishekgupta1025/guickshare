@@ -76,6 +76,8 @@ pub enum TransferState {
 
 #[derive(Debug, Default)]
 pub struct InnerState {
+    /// Started when the transfer moves to Wi-Fi; reported when it ends.
+    pub wifi_meter: Option<crate::utils::ThroughputMeter>,
     pub id: String,
     pub server_seq: i32,
     pub client_seq: i32,

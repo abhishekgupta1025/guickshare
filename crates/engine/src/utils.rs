@@ -309,6 +309,47 @@ pub fn gen_random(size: usize) -> Vec<u8> {
     data
 }
 
+/// CPU time (user + system) this process has used so far, all threads.
+pub fn process_cpu_time() -> std::time::Duration {
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `ru` is a writable rusage.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } != 0 {
+        return std::time::Duration::ZERO;
+    }
+    let tv = |t: libc::timeval| {
+        std::time::Duration::from_secs(t.tv_sec as u64) + std::time::Duration::from_micros(t.tv_usec as u64)
+    };
+    tv(ru.ru_utime) + tv(ru.ru_stime)
+}
+
+/// Throughput and CPU use of the Wi-Fi part of a transfer, logged at the end
+/// to tell a CPU-bound transfer (crypto, copies) from a network-bound one.
+#[derive(Debug, Clone, Copy)]
+pub struct ThroughputMeter {
+    start: std::time::Instant,
+    cpu: std::time::Duration,
+    bytes: u64,
+}
+
+impl ThroughputMeter {
+    pub fn start(bytes_so_far: u64) -> Self {
+        Self { start: std::time::Instant::now(), cpu: process_cpu_time(), bytes: bytes_so_far }
+    }
+
+    pub fn report(&self, label: &str, bytes_now: u64) {
+        let secs = self.start.elapsed().as_secs_f64();
+        let mb = bytes_now.saturating_sub(self.bytes) as f64 / 1e6;
+        let cpu = (process_cpu_time() - self.cpu).as_secs_f64();
+        if secs > 0.0 {
+            info!(
+                "{label}: {mb:.1} MB over Wi-Fi in {secs:.2}s = {:.2} MB/s; process CPU {cpu:.2}s ({:.0}% of one core)",
+                mb / secs,
+                100.0 * cpu / secs
+            );
+        }
+    }
+}
+
 /// This machine's hostname (`gethostname(2)`).
 pub fn hostname() -> Option<String> {
     let mut buf = [0u8; 256];

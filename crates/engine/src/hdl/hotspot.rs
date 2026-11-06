@@ -285,17 +285,22 @@ pub async fn start_hotspot() -> Result<HotspotGuard, anyhow::Error> {
     // A/B on an S22 Ultra (4 runs each, 2026-11-06): both bands joined in
     // ~4.4 s and finished 2 MB in ~10 s; 5 GHz keeps hotspot traffic out of
     // Bluetooth's band.
-    let plan: &[(&str, Option<&str>)] = &[("a", Some("36")), ("bg", None)];
+    // 80 MHz first: NetworkManager's "auto" width means the narrowest, and
+    // at 20 MHz the link (Wi-Fi 6, 2 streams, ~200-270 Mbit/s) capped
+    // transfers at ~9-13 MB/s with the CPU mostly idle. Older NetworkManager
+    // (no channel-width) or a card that refuses 80 MHz falls through.
+    let plan: &[(&str, Option<&str>, Option<&str>)] =
+        &[("a", Some("36"), Some("80mhz")), ("a", Some("36"), None), ("bg", None, None)];
     let mut last_err = None;
     let mut up = None;
-    for (band, channel) in plan {
-        match bring_up(&ifname, &ssid, &password, band, *channel).await {
+    for (band, channel, width) in plan {
+        match bring_up(&ifname, &ssid, &password, band, *channel, *width).await {
             Ok(r) => {
                 up = Some(r);
                 break;
             }
             Err(e) => {
-                warn!("Hotspot: couldn't host on band '{band}': {e}");
+                warn!("Hotspot: couldn't host on band '{band}' (width {width:?}): {e}");
                 last_err = Some(e);
             }
         }
@@ -334,6 +339,7 @@ async fn bring_up(
     password: &str,
     band: &str,
     channel: Option<&str>,
+    width: Option<&str>,
 ) -> Result<(HotspotGuard, Ipv4Addr), anyhow::Error> {
     // Drop any stale instance, then define and bring up the hotspot.
     let _ = nmcli(&["connection", "delete", CON_NAME]).await;
@@ -349,6 +355,9 @@ async fn bring_up(
     ];
     if let Some(ch) = channel {
         args.extend(["802-11-wireless.channel", ch]);
+    }
+    if let Some(w) = width {
+        args.extend(["802-11-wireless.channel-width", w]);
     }
     nmcli(&args).await?;
     let guard = HotspotGuard {
