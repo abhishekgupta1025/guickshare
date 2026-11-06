@@ -9,7 +9,8 @@ Terminal=false
 Categories=Network;FileTransfer;
 Keywords=quickshare;nearby;share;android;airdrop;guickshare;
 StartupWMClass=guickshare
-# "Open with" / "Send to": files are handed to the running instance and
-# queued to send. The spec has no wildcard type, so list common ones; any
-# file can still be opened with GuickShare via "Open with other application".
-MimeType=application/octet-stream;application/pdf;application/zip;application/x-7z-compressed;application/vnd.android.package-archive;text/plain;image/jpeg;image/png;image/gif;image/webp;image/heic;image/heif;image/avif;video/mp4;video/quicktime;video/x-matroska;video/webm;audio/mpeg;audio/mp4;audio/flac;audio/ogg;audio/x-wav;
+# "Open with": files are handed to the running instance and queued to send.
+# Only common types that always have another default app, so GuickShare
+# never becomes the double-click opener; anything else still works via
+# "Open with other application".
+MimeType=application/pdf;application/zip;text/plain;image/jpeg;image/png;image/gif;image/webp;video/mp4;video/quicktime;video/x-matroska;video/webm;audio/mpeg;audio/mp4;audio/flac;audio/ogg;audio/x-wav;
