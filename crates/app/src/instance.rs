@@ -26,6 +26,8 @@ fn socket_path() -> Option<PathBuf> {
         .map(|d| PathBuf::from(d).join("guickshare.sock"))
 }
 
+/// Sends `files` and waits for the running instance to confirm it took
+/// them. No confirmation means it's shutting down (or wedged), not running.
 fn hand_off(path: &std::path::Path, files: &[PathBuf]) -> std::io::Result<()> {
     let mut s = UnixStream::connect(path)?;
     let mut msg = Vec::new();
@@ -34,7 +36,19 @@ fn hand_off(path: &std::path::Path, files: &[PathBuf]) -> std::io::Result<()> {
         msg.push(0);
     }
     s.write_all(&msg)?;
-    s.shutdown(std::net::Shutdown::Write)
+    s.shutdown(std::net::Shutdown::Write)?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+    let mut ack = [0u8; 1];
+    s.read_exact(&mut ack)?;
+    Ok(())
+}
+
+/// Stops taking hand-offs: called when shutdown starts, so a launch during
+/// our exit starts a fresh instance instead of handing its files to us.
+pub fn release() {
+    if let Some(p) = socket_path() {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 /// Becomes the running instance, or hands `files` to the one already running.
@@ -45,9 +59,18 @@ pub fn claim(files: &[PathBuf]) -> Launch {
         tracing::warn!("XDG_RUNTIME_DIR unset; not enforcing a single instance");
         return Launch::Primary(rx);
     };
-    if hand_off(&path, files).is_ok() {
-        tracing::info!("GuickShare is already running; handed {} file(s) to it", files.len());
-        return Launch::Secondary;
+    // A few tries: an instance that is just exiting holds the socket for a
+    // moment without confirming.
+    for attempt in 0..5 {
+        match hand_off(&path, files) {
+            Ok(()) => {
+                tracing::info!("GuickShare is already running; handed {} file(s) to it", files.len());
+                return Launch::Secondary;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                || e.kind() == std::io::ErrorKind::ConnectionRefused => break,
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(200 * (attempt + 1))),
+        }
     }
     // Nobody listening: a leftover socket from a crash, or none at all.
     let _ = std::fs::remove_file(&path);
@@ -80,6 +103,7 @@ pub fn claim(files: &[PathBuf]) -> Launch {
                 if tx.send_blocking(files).is_err() {
                     break;
                 }
+                let _ = conn.write_all(&[1]);
             }
         })
         .ok();
@@ -149,11 +173,37 @@ mod tests {
         let sock = dir.join("s.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         let files = vec![PathBuf::from("/tmp/a b.png"), PathBuf::from("/tmp/c")];
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            conn.read_to_end(&mut buf).unwrap();
+            conn.write_all(&[1]).unwrap();
+            buf
+        });
         hand_off(&sock, &files).unwrap();
-        let (mut conn, _) = listener.accept().unwrap();
-        let mut buf = Vec::new();
-        conn.read_to_end(&mut buf).unwrap();
-        assert_eq!(buf, b"/tmp/a b.png\0/tmp/c\0");
+        assert_eq!(server.join().unwrap(), b"/tmp/a b.png\0/tmp/c\0");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod ack_tests {
+    use super::*;
+
+    #[test]
+    fn no_confirmation_is_not_a_hand_off() {
+        let dir = std::env::temp_dir().join(format!("gs-inst-noack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        // Accepts and reads, but never confirms: like an instance exiting.
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let _ = conn.read_to_end(&mut buf);
+        });
+        assert!(hand_off(&sock, &[]).is_err());
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

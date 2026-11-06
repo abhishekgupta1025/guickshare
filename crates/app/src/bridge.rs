@@ -216,6 +216,7 @@ async fn run(
         }
     }
 
+    crate::instance::release();
     rqs.stop().await;
     // The signal arrived on the engine thread; the UI is still running.
     std::process::exit(0);
