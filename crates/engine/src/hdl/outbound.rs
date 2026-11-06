@@ -145,6 +145,9 @@ pub struct OutboundRequest<S = TcpStream> {
     receiver: Receiver<ChannelMessage>,
     /// Bytes of a frame whose read was cancelled midway (see `read_raw_frame`).
     rx_pending: Vec<u8>,
+    /// Frames read while sending file data that weren't a cancel or a
+    /// hang-up; processed, in order, before the next socket read.
+    deferred: std::collections::VecDeque<location_nearby_connections::OfflineFrame>,
     payload: OutboundPayload,
     /// Mediums advertised to the peer in the ConnectionRequest. Defaults to
     /// Wi-Fi-LAN (the mDNS/TCP send path); a BLE send sets `[Ble, WifiLan]` so
@@ -212,6 +215,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             sender,
             receiver,
             rx_pending: Vec::new(),
+            deferred: std::collections::VecDeque::new(),
             payload,
             mediums: vec![Medium::WifiLan.into()],
             pending_bwu: None,
@@ -231,6 +235,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
     }
 
     pub async fn handle(&mut self) -> Result<(), anyhow::Error> {
+        if let Some(offline) = self.deferred.pop_front() {
+            return self.process_offline_frame(offline).await;
+        }
 
         tokio::select! {
             i = self.receiver.recv() => {
@@ -640,6 +647,57 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         }
 
         let offline = location_nearby_connections::OfflineFrame::decode(d2d_msg.message())?;
+        self.process_offline_frame(offline).await
+    }
+
+    /// Reads whatever the peer has already sent, without waiting. Returns
+    /// true (state updated) if it cancelled or disconnected; other frames
+    /// are queued for `handle`. Safe to abandon mid-read: frame reads keep
+    /// partial bytes (see `read_raw_frame`).
+    async fn peer_stopped_sending(&mut self) -> Result<bool, anyhow::Error> {
+        use location_nearby_connections::payload_transfer_frame::{PacketType, control_message::EventType};
+        use location_nearby_connections::v1_frame::FrameType;
+        loop {
+            let polled = tokio::select! {
+                biased;
+                r = self.read_encrypted_offline_frame() => Some(r),
+                _ = std::future::ready(()) => None,
+            };
+            let Some(r) = polled else { return Ok(false) };
+            let offline = match r {
+                Ok(f) => f,
+                Err(e) => {
+                    info!("Peer closed the connection mid-send: {e}");
+                    self.update_state(|e| e.state = TransferState::Disconnected, true).await;
+                    return Ok(true);
+                }
+            };
+            let v1 = offline.v1.as_ref();
+            let cancel = v1.and_then(|v| v.payload_transfer.as_ref()).is_some_and(|pt| {
+                pt.packet_type() == PacketType::Control
+                    && pt.control_message.as_ref().is_some_and(|c| {
+                        matches!(c.event(), EventType::PayloadCanceled | EventType::PayloadError)
+                    })
+            });
+            if cancel {
+                info!("Peer cancelled the transfer mid-send");
+                self.update_state(|e| e.state = TransferState::Cancelled, true).await;
+                return Ok(true);
+            }
+            if v1.is_some_and(|v| v.r#type() == FrameType::Disconnection) {
+                info!("Peer disconnected mid-send");
+                self.update_state(|e| e.state = TransferState::Disconnected, true).await;
+                return Ok(true);
+            }
+            self.deferred.push_back(offline);
+        }
+    }
+
+    /// Acts on one decrypted frame from the peer.
+    async fn process_offline_frame(
+        &mut self,
+        offline: location_nearby_connections::OfflineFrame,
+    ) -> Result<(), anyhow::Error> {
         let v1_frame = offline
             .v1
             .as_ref()
@@ -1801,6 +1859,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                                 };
                             }
                         };
+
+                        // The phone may cancel or hang up mid-send. Look,
+                        // without waiting, at anything it has sent: before,
+                        // nothing read the socket here, so a cancel only
+                        // surfaced as a failed write ("disconnected").
+                        if self.peer_stopped_sending().await? {
+                            return Err(anyhow!(crate::errors::AppError::NotAnError));
+                        }
 
                         // Workaround to limit scope of the immutable borrow on self
                         let (curr_state, buffer, bytes_read) = {
