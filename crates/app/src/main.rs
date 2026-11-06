@@ -69,7 +69,7 @@ fn main() {
         port: firewall::LAN_TCP_PORT,
     });
 
-    gpui_kit::application().run(move |cx| {
+    gpui_kit::application().with_assets(ui::Assets).run(move |cx| {
         gpui_kit::init(cx);
         ui::bind_keys(cx);
 
