@@ -6,6 +6,10 @@ nothing to install on the phone. Works over the same Wi-Fi network, and over
 Bluetooth LE with a Wi-Fi Direct / hotspot upgrade when there is no shared
 network.
 
+<p align="center">
+  <img src="docs/screenshot.png" alt="GuickShare main window: a file queued to send and a nearby phone found over Bluetooth" width="600">
+</p>
+
 GuickShare is an independent project, not affiliated with or endorsed by
 Google. "Quick Share" is a trademark of Google LLC and is used here only to
 describe compatibility.
