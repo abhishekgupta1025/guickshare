@@ -166,7 +166,7 @@ COSMIC, rtw89 Wi-Fi+BT).
    needs a network that doesn't isolate clients (not the guest Wi-Fi).
 9. Hotspot while staying online: use hostapd on a virtual AP interface like
    the user's `qs-hotspot` script instead of NetworkManager on wlan0.
-10. Private security reports (path traversal) to RQuickShare, Packet,
+10. Private security reports to RQuickShare, Packet,
    open-quickshare, before making this repo public.
 11. Packaging: AUR PKGBUILD, app icon, autostart; GitHub Actions CI.
 12. Tried and dropped 2026-11-06: a redesign after the Sonora music player

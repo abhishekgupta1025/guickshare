@@ -74,9 +74,8 @@ network.
 
 Parts of GuickShare, including the GPUI frontend and the engine security
 fixes, were written with [Claude](https://www.anthropic.com/claude)
-(Anthropic) under the maintainer's direction. The path-traversal issue in the
-upstream engine was found during that work. Commits with AI involvement carry
-a `Co-Authored-By: Claude` trailer.
+(Anthropic) under the maintainer's direction. Commits with AI involvement
+carry a `Co-Authored-By: Claude` trailer.
 
 ## License
 
