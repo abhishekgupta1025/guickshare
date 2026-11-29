@@ -14,8 +14,7 @@ describe compatibility.
   [gpui-kit](https://gpui-kit.com) 0.9: native GPU-rendered UI, no WebKit.
 - **Engine:** `crates/engine`, vendored from
   [open-quickshare](https://github.com/ignotusbucius/open-quickshare)
-  (itself built on [rquickshare](https://github.com/Martichou/rquickshare)),
-  with security and robustness fixes. See `crates/engine/VENDORED.md`.
+  (itself built on [rquickshare](https://github.com/Martichou/rquickshare)).
 
 ## Build
 
