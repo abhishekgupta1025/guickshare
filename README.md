@@ -15,34 +15,7 @@ describe compatibility.
 - **Engine:** `crates/engine`, vendored from
   [open-quickshare](https://github.com/ignotusbucius/open-quickshare)
   (itself built on [rquickshare](https://github.com/Martichou/rquickshare)),
-  with the security and robustness fixes listed below. See
-  `crates/engine/VENDORED.md`.
-
-## Changes from the upstream engine
-
-Security:
-- **Path traversal on receive fixed.** Incoming file names were joined to the
-  download directory unchecked, so a sender could write anywhere the user can
-  (`../` or an absolute path). Names are now reduced to a single safe
-  component; files are created with `create_new` (no overwrite, no symlink
-  follow), and duplicate names within a transfer are de-conflicted.
-- **Malformed-peer panics removed:** invalid P-256 keys, negative or
-  over-declared payload sizes, and out-of-order UKEY2 messages now fail the
-  session instead of panicking.
-- **Wi-Fi passwords never on the command line.** Hotspot/join profiles use
-  `psk-flags=2` and receive the secret via a 0600 `passwd-file` in
-  `$XDG_RUNTIME_DIR`. Profiles are in-memory only (`save no`) and stale ones
-  from a crashed run are removed at startup.
-
-Robustness:
-- Fixed LAN port (61811) so firewall rules can target it, with fallback.
-- ufw **and** firewalld detected; one-click rule via the polkit prompt.
-- Bluetooth state detected; BLE services are skipped cleanly when it's off,
-  with an in-app "Turn on" button.
-- Unmanaged Wi-Fi interfaces are never used for hotspots.
-- Network teardown no longer blocks async worker threads.
-- Auto-accept from trusted (name-matched) devices is capped at 1 GB.
-- Logs are kept in `~/.local/state/guickshare/` (5 days).
+  with security and robustness fixes. See `crates/engine/VENDORED.md`.
 
 ## Build
 
